@@ -1,0 +1,10 @@
+[Unit]
+Description=Back up theater ticket requests
+ConditionPathExists=/opt/theater-ticket-bot/data/requests.sqlite3
+
+[Service]
+Type=oneshot
+User=theaterbot
+WorkingDirectory=/opt/theater-ticket-bot
+ExecStart=/opt/theater-ticket-bot/.venv/bin/python /opt/theater-ticket-bot/backup.py
+UMask=0077

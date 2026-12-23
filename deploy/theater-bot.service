@@ -1,0 +1,15 @@
+[Unit]
+Description=Telegram theater ticket bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=theaterbot
+WorkingDirectory=/opt/theater-ticket-bot
+ExecStart=/opt/theater-ticket-bot/.venv/bin/python /opt/theater-ticket-bot/bot.py
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
