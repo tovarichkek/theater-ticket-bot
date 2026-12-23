@@ -5,19 +5,30 @@ from pathlib import Path
 from uuid import uuid4
 
 from aiogram import Bot, Dispatcher, F, Router
-from aiogram.filters import Command, CommandObject, CommandStart, StateFilter
+from aiogram.exceptions import TelegramAPIError
+from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import KeyboardButton, Message, ReplyKeyboardMarkup
+from aiogram.types import BotCommand, BotCommandScopeChat, CallbackQuery, Message
 from aiogram.utils.token import TokenValidationError
 
-from database import PROJECT, initialize, new_requests, submit
+from admin import router as admin_router
+from database import PROJECT, initialize, submit
+from ui import APPLY, CANCEL, REAPPLY, keyboard, summary
 
-APPLY = "Подать заявку на билеты"
-CANCEL = "Отменить заполнение"
 SKIP = "Без пожеланий"
 CONFIRM = "Подтвердить заявку"
 MAX_NOTES = 400
+PUBLIC_COMMANDS = [
+    BotCommand(command="start", description="Открыть главное меню"),
+    BotCommand(command="help", description="Показать список команд"),
+    BotCommand(command="myid", description="Показать ваш Telegram ID"),
+    BotCommand(command="cancel", description="Отменить текущее действие"),
+]
+ADMIN_COMMANDS = [
+    BotCommand(command="queue", description="Показать новые заявки"),
+    BotCommand(command="request", description="Открыть заявку по номеру"),
+]
 
 router = Router()
 router.message.filter(F.chat.type == "private")
@@ -31,13 +42,6 @@ class Application(StatesGroup):
     quantity = State()
     notes = State()
     confirmation = State()
-
-
-def keyboard(*labels: str) -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text=label)] for label in labels],
-        resize_keyboard=True,
-    )
 
 
 def read_json(path: Path) -> dict:
@@ -64,13 +68,21 @@ def valid_catalog(branch: object, depth: int = 3) -> bool:
     )
 
 
-def summary(draft: dict) -> str:
-    return (
-        f"{draft['theater']} · {draft['show']}\n"
-        f"{draft['performance']} · {draft['category']}\n"
-        f"Билетов — {draft['quantity']}\n"
-        f"Пожелания — {draft['notes'] or 'нет'}"
-    )
+async def register_commands(bot: Bot, admin_ids: set[int]) -> None:
+    try:
+        await bot.set_my_commands(PUBLIC_COMMANDS)
+    except TelegramAPIError as error:
+        logging.warning("Меню команд Telegram не обновлено: %s", type(error).__name__)
+    updated = 0
+    for user_id in sorted(admin_ids):
+        try:
+            await bot.set_my_commands(
+                PUBLIC_COMMANDS + ADMIN_COMMANDS, scope=BotCommandScopeChat(chat_id=user_id)
+            )
+            updated += 1
+        except TelegramAPIError as error:
+            logging.warning("Служебное меню Telegram не обновлено: %s", type(error).__name__)
+    logging.info("Обновлено служебных меню Telegram: %d", updated)
 
 
 @router.message(CommandStart())
@@ -85,33 +97,31 @@ async def my_id(message: Message) -> None:
         await message.answer(f"Ваш Telegram ID — {message.from_user.id}")
 
 
-@router.message(Command("queue"))
-async def queue(message: Message, command: CommandObject, admin_ids: set[int]) -> None:
-    if not message.from_user or message.from_user.id not in admin_ids:
-        await message.answer("Очередь доступна активистам.")
-        return
-    try:
-        after = int(command.args or 0)
-        if not 0 <= after < 2 ** 63:
-            raise ValueError
-    except ValueError:
-        await message.answer("Введите /queue или /queue с номером последней заявки.")
-        return
-    page_size = 4
-    rows = new_requests(after, page_size + 1)
-    if not rows:
-        await message.answer("В очереди больше нет заявок.")
-        return
-    items = [f"Заявка #{row['id']}\n{summary(row)}" for row in rows[:page_size]]
-    if len(rows) > page_size:
-        items.append(f"Следующие заявки — /queue {rows[page_size - 1]['id']}")
-    await message.answer("\n\n".join(items))
+@router.message(Command("help"))
+async def help_commands(message: Message, admin_ids: set[int]) -> None:
+    is_admin = message.from_user is not None and message.from_user.id in admin_ids
+    commands = PUBLIC_COMMANDS + (ADMIN_COMMANDS if is_admin else [])
+    lines = [f"/{item.command} — {item.description}" for item in commands]
+    if is_admin:
+        lines.append("\nПример открытия по номеру — /request 1.")
+    await message.answer("\n".join(lines))
 
 
+@router.message(Command("queue", "request"))
+async def restricted_command(message: Message) -> None:
+    await message.answer("Очередь и карточки заявок доступны активистам.")
+
+
+@router.callback_query(F.data.startswith("request:"))
+async def restricted_action(callback: CallbackQuery) -> None:
+    await callback.answer("Откройте карточку из своего служебного меню.", show_alert=True)
+
+
+@router.message(Command("cancel"))
 @router.message(F.text == CANCEL)
 async def cancel(message: Message, state: FSMContext) -> None:
     await state.clear()
-    await message.answer("Заполнение остановлено.", reply_markup=keyboard(APPLY))
+    await message.answer("Текущее действие отменено.", reply_markup=keyboard(APPLY))
 
 
 @router.message(StateFilter(None), F.text == APPLY)
@@ -119,6 +129,13 @@ async def choose_theater(message: Message, state: FSMContext, catalog: dict) -> 
     await state.set_data({"submission_id": uuid4().hex})
     await state.set_state(Application.theater)
     await message.answer("Выберите театр.", reply_markup=keyboard(*catalog, CANCEL))
+
+
+@router.callback_query(F.data == REAPPLY, F.message.chat.type == "private")
+async def apply_again(callback: CallbackQuery, state: FSMContext, catalog: dict) -> None:
+    await callback.answer()
+    if isinstance(callback.message, Message):
+        await choose_theater(callback.message, state, catalog)
 
 
 @router.message(Application.theater)
@@ -245,6 +262,8 @@ async def main() -> None:
 
     initialize()
     dispatcher = Dispatcher(catalog=catalog, admin_ids=set(admins))
+    dispatcher.startup.register(register_commands)
+    dispatcher.include_router(admin_router)
     dispatcher.include_router(router)
     await dispatcher.start_polling(bot, handle_as_tasks=False)
 
