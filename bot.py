@@ -3,7 +3,7 @@ import json
 import logging
 import sqlite3
 from contextlib import suppress
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from time import time
 from uuid import uuid4
@@ -18,7 +18,12 @@ from aiogram.utils.token import TokenValidationError
 
 from admin import router as admin_router
 from archive import archive_expired, archive_lock
-from database import PROJECT, PerformanceUnavailable, closed_performances, initialize, submit, sync_performances
+from catalog import category_key
+from database import (
+    MAX_TICKETS, PROJECT, InsufficientTickets, PerformanceUnavailable, available_tickets, closed_performances,
+    expire_payments, initialize, managed_sessions, submit, sync_inventory, sync_performances,
+)
+from event_creation import CREATE_EVENT
 from student import router as student_router
 from ui import APPLY, CANCEL, MY_REQUESTS, REAPPLY, keyboard, summary
 
@@ -38,6 +43,7 @@ ADMIN_COMMANDS = [
     BotCommand(command="queue", description="Показать новые заявки"),
     BotCommand(command="approved", description="Показать одобренные заявки по сеансам"),
     BotCommand(command="events", description="Посмотреть и закрыть сеанс"),
+    BotCommand(command="newevent", description="Создать сеанс и указать запас билетов"),
     BotCommand(command="request", description="Открыть заявку по номеру"),
 ]
 
@@ -85,10 +91,19 @@ def valid_catalog(branch: object, depth: int = 3) -> bool:
             categories, _ = session_details(branch)
         except (ValueError, OverflowError, OSError):
             return False
-        return isinstance(categories, list) and bool(categories) and all(
+        if not isinstance(categories, list) or not categories or not all(
             isinstance(label, str) and 0 < len(label) <= 100 and label != CANCEL
             for label in categories
-        )
+        ):
+            return False
+        if len({category_key(label) for label in categories}) != len(categories):
+            return False
+        if isinstance(branch, dict) and "capacity" in branch:
+            slots = branch["capacity"]
+            return isinstance(slots, dict) and slots.keys() == set(categories) and all(
+                type(capacity) is int and 0 <= capacity <= 10000 for capacity in slots.values()
+            )
+        return True
     return isinstance(branch, dict) and bool(branch) and all(
         0 < len(label) <= 100 and label != CANCEL and valid_catalog(children, depth - 1)
         for label, children in branch.items()
@@ -104,10 +119,27 @@ def open_performances(performances: dict, theater: str, show: str, closed: set[t
     }
 
 
+def current_catalog(base: dict) -> dict:
+    catalog = {theater: {show: dict(seances) for show, seances in shows.items()} for theater, shows in base.items()}
+    received = set()
+    for row in managed_sessions():
+        performances = catalog.setdefault(row["theater"], {}).setdefault(row["show"], {})
+        key = row["theater"], row["show"], row["performance"]
+        if key not in received:
+            performances[row["performance"]] = {
+                "categories": [],
+                "ends_at": datetime.fromtimestamp(row["ends_at"], timezone.utc).isoformat(),
+            }
+            received.add(key)
+        performances[row["performance"]]["categories"].append(row["label"])
+    return catalog
+
+
 async def archive_loop() -> None:
     while True:
         try:
             async with archive_lock:
+                await asyncio.to_thread(expire_payments)
                 count = await asyncio.to_thread(archive_expired)
             if count:
                 logging.info("Заявок перенесено в архив: %d", count)
@@ -156,12 +188,12 @@ async def help_commands(message: Message, admin_ids: set[int]) -> None:
     await message.answer("\n".join(lines), link_preview_options={"is_disabled": True})
 
 
-@router.message(Command("queue", "request", "approved", "events"))
+@router.message(Command("queue", "request", "approved", "events", "newevent"))
 async def restricted_command(message: Message) -> None:
     await message.answer("Очередь и карточки заявок доступны активистам.")
 
 
-@router.callback_query(F.data.startswith("request:") | F.data.startswith("adminview:"))
+@router.callback_query(F.data.startswith("request:") | F.data.startswith("adminview:") | (F.data == CREATE_EVENT))
 async def restricted_action(callback: CallbackQuery) -> None:
     await callback.answer("Откройте карточку из своего служебного меню.", show_alert=True)
 
@@ -185,6 +217,7 @@ async def begin_application(message: Message, state: FSMContext) -> None:
 
 @router.message(Application.membership, F.text == CONFIRM_MEMBERSHIP)
 async def choose_theater(message: Message, state: FSMContext, catalog: dict) -> None:
+    catalog = current_catalog(catalog)
     closed = closed_performances()
     theaters = [
         theater for theater, shows in catalog.items()
@@ -213,6 +246,7 @@ async def apply_again(callback: CallbackQuery, state: FSMContext) -> None:
 
 @router.message(Application.theater)
 async def choose_show(message: Message, state: FSMContext, catalog: dict) -> None:
+    catalog = current_catalog(catalog)
     theater = message.text
     if theater not in catalog:
         await message.answer("Выберите театр кнопкой под полем ввода.")
@@ -233,7 +267,7 @@ async def choose_show(message: Message, state: FSMContext, catalog: dict) -> Non
 @router.message(Application.show)
 async def choose_performance(message: Message, state: FSMContext, catalog: dict) -> None:
     theater = (await state.get_data())["theater"]
-    shows = catalog[theater]
+    shows = current_catalog(catalog).get(theater, {})
     show = message.text
     if show not in shows:
         await message.answer("Выберите спектакль кнопкой.")
@@ -251,43 +285,68 @@ async def choose_performance(message: Message, state: FSMContext, catalog: dict)
 async def choose_category(message: Message, state: FSMContext, catalog: dict, demo_catalog: bool = False) -> None:
     draft = await state.get_data()
     theater, show = draft["theater"], draft["show"]
-    performances = open_performances(catalog[theater][show], theater, show, closed_performances())
+    all_sessions = current_catalog(catalog).get(theater, {}).get(show, {})
+    performances = open_performances(all_sessions, theater, show, closed_performances())
     performance = message.text
     if performance not in performances:
         await message.answer("Выберите сеанс кнопкой.")
         return
     categories, end = session_details(performances[performance])
-    await state.update_data(performance=performance, ends_at=end)
+    stock = available_tickets((theater, show, performance), categories)
+    offered = [category for category, remaining in stock.items() if remaining != 0]
+    if not offered:
+        await message.answer("Свободных билетов на этот сеанс пока нет. Выберите другой сеанс.")
+        return
+    await state.update_data(performance=performance, ends_at=end, categories=categories)
     await state.set_state(Application.category)
     prompt = "Выберите категорию мест. Наличие билетов уточняется при обработке заявки."
-    if demo_catalog:
+    if demo_catalog and theater in catalog and show in catalog[theater] and performance in catalog[theater][show]:
         prompt += "\nЦены демонстрационные."
-    await message.answer(prompt, reply_markup=keyboard(*categories, CANCEL))
+    availability = [f"{category} — доступно {stock[category]}" for category in offered if stock[category] is not None]
+    if availability:
+        prompt += "\n\n" + "\n".join(availability)
+    await message.answer(prompt, reply_markup=keyboard(*offered, CANCEL))
 
 
 @router.message(Application.category)
-async def choose_quantity(message: Message, state: FSMContext, catalog: dict) -> None:
+async def choose_quantity(message: Message, state: FSMContext) -> None:
     draft = await state.get_data()
-    categories, _ = session_details(catalog[draft["theater"]][draft["show"]][draft["performance"]])
-    if message.text not in categories:
+    category = message.text
+    if category not in draft["categories"]:
         await message.answer("Выберите категорию кнопкой.")
         return
-    await state.update_data(category=message.text)
+    seance = draft["theater"], draft["show"], draft["performance"]
+    remaining = available_tickets(seance, [category])[category]
+    if remaining == 0:
+        await message.answer("Эта категория уже распродана. Выберите другую категорию или начните заново через /start.")
+        return
+    maximum = MAX_TICKETS if remaining is None else min(remaining, MAX_TICKETS)
+    await state.update_data(category=category)
     await state.set_state(Application.quantity)
     await message.answer(
-        "Сколько билетов нужно? Введите число от 1 до 10.",
-        reply_markup=keyboard("1", "2", "3", "4", CANCEL),
+        f"Сколько билетов нужно? Введите число от 1 до {maximum}.",
+        reply_markup=keyboard(*(str(n) for n in range(1, min(maximum, 4) + 1)), CANCEL),
     )
 
 
 @router.message(Application.quantity)
 async def ask_notes(message: Message, state: FSMContext) -> None:
+    draft = await state.get_data()
+    seance = draft["theater"], draft["show"], draft["performance"]
+    category = draft["category"]
+    remaining = available_tickets(seance, [category])[category]
+    if remaining == 0:
+        await state.set_state(Application.category)
+        await message.answer("Эта категория распродана. Выберите другую.",
+                             reply_markup=keyboard(*(label for label in draft["categories"] if label != category), CANCEL))
+        return
+    maximum = MAX_TICKETS if remaining is None else min(remaining, MAX_TICKETS)
     try:
         quantity = int(message.text or "")
-        if not 1 <= quantity <= 10:
+        if not 1 <= quantity <= maximum:
             raise ValueError
     except ValueError:
-        await message.answer("Введите целое число от 1 до 10.")
+        await message.answer(f"Введите целое число от 1 до {maximum}.")
         return
     await state.update_data(quantity=quantity)
     await state.set_state(Application.notes)
@@ -320,6 +379,18 @@ async def save_application(message: Message, state: FSMContext) -> None:
         draft.update(display_name=message.from_user.full_name, username=message.from_user.username)
     try:
         number = submit(message.chat.id, draft)
+    except InsufficientTickets as error:
+        if error.remaining:
+            maximum = min(error.remaining, MAX_TICKETS)
+            await state.set_state(Application.quantity)
+            await message.answer(
+                f"Остаток изменился. Введите количество от 1 до {maximum}.",
+                reply_markup=keyboard(*(str(n) for n in range(1, min(maximum, 4) + 1)), CANCEL),
+            )
+        else:
+            await state.set_state(Application.category)
+            await message.answer("Эта категория распродана. Выберите другую.", reply_markup=keyboard(*draft["categories"], CANCEL))
+        return
     except PerformanceUnavailable:
         await state.clear()
         await message.answer("Этот сеанс закрыт. Выберите другой.", reply_markup=keyboard(APPLY, MY_REQUESTS))
@@ -367,6 +438,14 @@ async def main() -> None:
         for theater, shows in catalog.items()
         for show, performances in shows.items()
         for performance, session in performances.items()
+    ])
+    sync_inventory([
+        (theater, show, performance, category, capacity)
+        for theater, shows in catalog.items()
+        for show, performances in shows.items()
+        for performance, session in performances.items()
+        if isinstance(session, dict)
+        for category, capacity in session.get("capacity", {}).items()
     ])
     dispatcher = Dispatcher(catalog=catalog, admin_ids=set(admins), demo_catalog=demo_catalog)
     dispatcher.startup.register(register_commands)

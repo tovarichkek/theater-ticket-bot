@@ -1,13 +1,8 @@
 import csv
-import re
 from collections import Counter
 from io import StringIO
 
-PRICE_SUFFIX = re.compile(r" · \d[\d\s]*(?:[.,]\d{1,2})?\s*₽$")
-
-
-def category_name(label: str) -> str:
-    return PRICE_SUFFIX.sub("", label)
+from catalog import category_name
 
 
 def category_summary(rows) -> str:

@@ -1,6 +1,8 @@
 import asyncio
 import logging
 import sqlite3
+from time import time
+from urllib.parse import urlsplit
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import (
@@ -18,22 +20,30 @@ from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton
 from pydantic import Field
 
 from archive import archive_lock, close_event
+from catalog import category_name
 from database import (
+    InsufficientTickets, InventoryNotConfigured, PerformanceUnavailable,
     approved_category_totals, approved_event_export, approved_performances, approved_requests,
     approved_theaters, begin_delivery, finish_delivery,
-    event_theaters, events, get_performance, get_request, is_current_approval, new_requests, save_decision,
+    event_inventory, event_theaters, events, get_performance, get_request, is_current_approval, new_requests,
+    reject_request, reserve_payment,
 )
-from report import approved_csv, category_name, category_summary
-from student import approval_shortcut
+from event_creation import CREATE_EVENT, router as event_creation_router
+from report import approved_csv, category_summary
+from student import approval_shortcut, demo_payment_markup
 from ui import (
     APPLY, CANCEL, MY_REQUESTS, PAGE_SIZE, REAPPLY, STATUS_LABELS, keyboard, page_markup,
     page_title, result_text, summary, update_card,
 )
 
 CONFIRM_DECISION = "Подтвердить решение"
+DEFAULT_PAYMENT_LINK = "https://example.com/theatre-payment"
+DEMO_LINK_BUTTON = "Демо-ссылка"
+DEMO_COMMENT_BUTTON = "Демо-текст"
+DEMO_COMMENT = "Для вас есть билеты по заявке. Ссылка на покупку ниже."
 MAX_COMMENT = 700
 NO_LINK_PREVIEW = LinkPreviewOptions(is_disabled=True)
-ACTION_LABELS = {"accepted": "Принять", "rejected": "Отклонить"}
+ACTION_LABELS = {"accepted": "Подтвердить наличие и отправить ссылку", "rejected": "Отклонить"}
 DELIVERY_LABELS = {
     "pending": "ждёт отправки",
     "sending": "нужно проверить, дошло ли сообщение",
@@ -50,9 +60,11 @@ class IsAdmin(BaseFilter):
 router = Router()
 router.message.filter(F.chat.type == "private", IsAdmin())
 router.callback_query.filter(F.message.chat.type == "private", IsAdmin())
+router.include_router(event_creation_router)
 
 
 class Review(StatesGroup):
+    payment_link = State()
     comment = State()
     confirm = State()
 
@@ -102,7 +114,7 @@ async def show_request(message: Message, number: int) -> None:
         delivery_status = request["delivery_status"]
         text += f"\n\nСообщение для студента\n{result_text(request)}"
         text += f"\n\nУведомление — {DELIVERY_LABELS[delivery_status]}."
-        if delivery_status in {"pending", "failed"}:
+        if delivery_status in {"pending", "failed"} and status != "payment_expired":
             buttons.append([button("Отправить уведомление", number, "notify")])
         if is_current_approval(request):
             student = request["display_name"] or "Telegram-пользователь"
@@ -174,7 +186,7 @@ def events_page(view: str, number: int, index: int):
         rows, index, pages, total = event_theaters(index, PAGE_SIZE)
         title = "Сеансы · выберите театр"
         items = [list_button(row["theater"][:58], "events", row["id"]) for row in rows]
-        back = None
+        back = InlineKeyboardButton(text="Создать сеанс", callback_data=CREATE_EVENT)
     else:
         theater = get_performance(number)
         rows, index, pages, total = events(number, index, PAGE_SIZE)
@@ -253,6 +265,11 @@ async def event_card(callback: CallbackQuery, callback_data: AdminView) -> None:
             [list_button("← Вернуться к сеансу", "open_event", number)],
         ]
     else:
+        inventory = event_inventory(number)
+        if inventory:
+            text += "\n\nОстатки билетов\n" + "\n".join(
+                f"{label} — {available} из {capacity}" for label, capacity, available in inventory
+            )
         rows = [
             [list_button("Одобренные заявки и итоги", "event_report", number)],
             [list_button("Закрыть сеанс", "review_close", number)],
@@ -306,12 +323,17 @@ async def start_review(callback: CallbackQuery, callback_data: RequestAction, st
         return
     action = callback_data.action
     await state.set_data({"number": number, "action": action})
-    await state.set_state(Review.comment)
     if action == "accepted":
-        prompt = f"Напишите сообщение для студента по заявке #{number}."
+        await state.set_state(Review.payment_link)
+        await callback.message.answer(
+            f"Здесь активист добавляет ссылку на оплату по заявке #{number}. "
+            "Заявка станет одобренной после подтверждения оплаты от сервиса. "
+            "Пока ответ сервиса имитирует кнопка у студента. Пришлите тестовую ссылку или выберите «Демо-ссылка».",
+            reply_markup=keyboard(DEMO_LINK_BUTTON, CANCEL),
+        )
     else:
-        prompt = f"Напишите причину отклонения заявки #{number}."
-    await callback.message.answer(prompt, reply_markup=keyboard(CANCEL))
+        await state.set_state(Review.comment)
+        await callback.message.answer(f"Напишите причину отклонения заявки #{number}.", reply_markup=keyboard(CANCEL))
 
 
 @router.callback_query(RequestAction.filter(F.action == "contact"))
@@ -330,6 +352,26 @@ async def start_contact(callback: CallbackQuery, callback_data: RequestAction, s
 review_text = F.text & ~F.text.startswith("/") & (F.text != CANCEL)
 
 
+@router.message(Review.payment_link, review_text)
+async def record_payment_link(message: Message, state: FSMContext) -> None:
+    text = message.text.strip()
+    link = DEFAULT_PAYMENT_LINK if text == DEMO_LINK_BUTTON else text
+    try:
+        parsed = urlsplit(link)
+        if (
+            len(link) > 500 or parsed.scheme not in {"https", "http"} or not parsed.hostname
+            or any(character.isspace() for character in link)
+        ):
+            raise ValueError
+    except ValueError:
+        await message.answer("Пришлите одну тестовую ссылку, начинающуюся с https://, или нажмите «Демо-ссылка».")
+        return
+    await state.update_data(payment_link=link)
+    await state.set_state(Review.comment)
+    await message.answer("Напишите сообщение о покупке или выберите демо-текст.",
+                         reply_markup=keyboard(DEMO_COMMENT_BUTTON, CANCEL))
+
+
 def contact_message(number: int, comment: str) -> str:
     return f"Сообщение по заявке #{number}\n\n{comment}"
 
@@ -337,6 +379,9 @@ def contact_message(number: int, comment: str) -> str:
 @router.message(Review.comment, review_text)
 async def record_comment(message: Message, state: FSMContext) -> None:
     comment = (message.text or "").strip()
+    current = await state.get_data()
+    if current["action"] == "accepted" and comment == DEMO_COMMENT_BUTTON:
+        comment = DEMO_COMMENT
     if not comment or len(comment) > MAX_COMMENT:
         await message.answer(f"Введите комментарий от 1 до {MAX_COMMENT} символов.")
         return
@@ -345,7 +390,8 @@ async def record_comment(message: Message, state: FSMContext) -> None:
     if draft["action"] == "contact":
         preview = contact_message(draft["number"], comment)
     else:
-        preview = result_text({"id": draft["number"], "status": draft["action"], "link": None, **draft})
+        status = "awaiting_payment" if draft["action"] == "accepted" else "rejected"
+        preview = result_text({"id": draft["number"], "status": status, "link": None, **draft})
     await message.answer(
         f"Проверьте сообщение перед отправкой\n\n{preview}",
         reply_markup=keyboard(CONFIRM_DECISION, CANCEL),
@@ -355,11 +401,15 @@ async def record_comment(message: Message, state: FSMContext) -> None:
 
 async def send_result(bot: Bot, number: int) -> str:
     request = get_request(number)
-    if request is None or not begin_delivery(number):
+    if request and request["status"] == "awaiting_payment" and request["payment_expires_at"] <= int(time()):
+        return "Срок брони истёк."
+    if request is None or request["status"] == "payment_expired" or not begin_delivery(number):
         return "Повторная отправка остановлена. Проверьте состояние в карточке заявки."
     markup = None
     if request["status"] == "accepted":
         markup = approval_shortcut()
+    elif request["status"] == "awaiting_payment":
+        markup = demo_payment_markup(number)
     elif request["status"] in {"rejected", "removed"}:
         markup = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="Подать новую заявку", callback_data=REAPPLY)]
@@ -402,11 +452,38 @@ async def confirm_review(message: Message, state: FSMContext, bot: Bot) -> None:
         await message.answer(response, reply_markup=keyboard(APPLY, MY_REQUESTS))
         return
     async with archive_lock:
-        saved = save_decision(number, message.from_user.id, draft["action"], draft["comment"])
+        try:
+            if draft["action"] == "accepted":
+                saved = reserve_payment(number, message.from_user.id, draft["comment"], draft["payment_link"])
+            else:
+                saved = reject_request(number, message.from_user.id, draft["comment"])
+        except InsufficientTickets as error:
+            await state.clear()
+            await message.answer(
+                f"Для заявки #{number} доступно билетов — {error.remaining}. "
+                f"Откройте /request {number}, чтобы сообщить студенту о доступном варианте.",
+                reply_markup=keyboard(APPLY, MY_REQUESTS),
+            )
+            return
+        except InventoryNotConfigured:
+            await state.clear()
+            await message.answer(
+                "Для этой категории ещё не задан лимит билетов. Укажите его в афише перед бронированием.",
+                reply_markup=keyboard(APPLY, MY_REQUESTS),
+            )
+            return
+        except PerformanceUnavailable:
+            await state.clear()
+            await message.answer("Этот сеанс уже завершился или закрыт.", reply_markup=keyboard(APPLY, MY_REQUESTS))
+            return
         await state.clear()
         if saved:
             delivery = await send_result(bot, number)
-            response = f"Решение по заявке #{number} сохранено. {delivery}\nКарточка — /request {number}"
+            status_message = (
+                "Билеты забронированы, заявка ждёт подтверждения оплаты."
+                if draft["action"] == "accepted" else "Решение сохранено."
+            )
+            response = f"Заявка #{number}. {status_message} {delivery}\nКарточка — /request {number}"
         else:
             response = "Заявка уже обработана или отозвана."
     await message.answer(response, reply_markup=keyboard(APPLY, MY_REQUESTS))

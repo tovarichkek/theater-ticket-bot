@@ -8,6 +8,8 @@ REAPPLY = "apply_again"
 PAGE_SIZE = 8
 STATUS_LABELS = {
     "new": "ждёт обработки",
+    "awaiting_payment": "ожидает подтверждения оплаты",
+    "payment_expired": "срок оплаты истёк",
     "accepted": "принята",
     "rejected": "отклонена",
     "removed": "закрыта",
@@ -34,6 +36,12 @@ def summary(draft) -> str:
 def result_text(request) -> str:
     if request["status"] == "rejected":
         return f"Вашу заявку отклонили по следующей причине: {request['comment']}"
+    if request["status"] == "awaiting_payment":
+        return (
+            f"Для заявки #{request['id']} забронированы билеты.\n\n"
+            f"{request['comment']}\n\nСсылка на покупку\n{request['payment_link']}\n\n"
+            "Тестовый режим. Для имитации ответа платёжного сервиса нажмите кнопку ниже."
+        )
     text = f"Заявка #{request['id']} {STATUS_LABELS[request['status']]}.\n\n{request['comment']}"
     if request["link"]:
         return f"{text}\n\n{request['link']}"

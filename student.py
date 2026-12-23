@@ -1,11 +1,13 @@
+from time import time
+
 from aiogram import F, Router
 from aiogram.filters import Command, StateFilter
 from aiogram.filters.callback_data import CallbackData
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from pydantic import Field
 
-from database import cancel_request, get_request, is_current_approval, student_requests
-from ui import MY_REQUESTS, PAGE_SIZE, STATUS_LABELS, page_markup, page_title, summary, update_card
+from database import cancel_request, confirm_demo_payment, get_request, is_current_approval, student_requests
+from ui import MY_REQUESTS, PAGE_SIZE, REAPPLY, STATUS_LABELS, page_markup, page_title, result_text, summary, update_card
 
 router = Router()
 router.message.filter(F.chat.type == "private")
@@ -26,6 +28,14 @@ def button(label: str, view: str, number: int = 0, page: int = 0) -> InlineKeybo
 
 def approval_shortcut() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[button("Мои одобренные заявки", "approved_notice")]])
+
+
+def demo_payment_button(number: int) -> InlineKeyboardButton:
+    return button("Сервис подтвердил оплату (демо)", "demo_payment", number)
+
+
+def demo_payment_markup(number: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[demo_payment_button(number)]])
 
 
 def application_list(chat_id: int, index: int, view: str = "list"):
@@ -100,11 +110,37 @@ async def open_request(callback: CallbackQuery, callback_data: StudentView) -> N
         text = f"Заявка #{request['id']} {STATUS_LABELS[status]}.\n\n{summary(request)}"
         if status == "new":
             rows.insert(0, [button("Отозвать заявку", "cancel", request["id"])])
+        elif status == "awaiting_payment" and request["payment_expires_at"] > int(time()):
+            text += f"\n\n{result_text(request)}"
+            rows.insert(0, [demo_payment_button(request["id"])])
+        elif status in {"payment_expired", "awaiting_payment"}:
+            text = f"Срок брони по заявке #{request['id']} истёк. Можно подать новую заявку."
+            rows.insert(0, [InlineKeyboardButton(text="Подать новую заявку", callback_data=REAPPLY)])
         elif request["comment"]:
             text += f"\n\nСообщение активиста\n{request['comment']}"
             if request["link"]:
                 text += f"\n{request['link']}"
     await update_card(callback, text, InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@router.callback_query(StudentView.filter(F.view == "demo_payment"))
+async def mark_demo_payment(callback: CallbackQuery, callback_data: StudentView) -> None:
+    number = callback_data.number
+    result = confirm_demo_payment(number, callback.from_user.id)
+    if result == "confirmed":
+        await callback.answer("Демо-оплата подтверждена.")
+        if isinstance(callback.message, Message):
+            await callback.message.answer(
+                f"Сервис подтвердил оплату (демо). Заявка #{number} одобрена.",
+                reply_markup=approval_shortcut(),
+            )
+    else:
+        messages = {
+            "confirmed_before": "Оплата уже подтверждена. Заявка есть в «Моих одобренных заявках».",
+            "expired": "Срок брони истёк. Можно подать новую заявку.",
+            "unavailable": "Оплата по этой заявке недоступна.",
+        }
+        await callback.answer(messages[result], show_alert=True)
 
 
 @router.callback_query(StudentView.filter(F.view == "cancel"))
