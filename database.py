@@ -76,6 +76,8 @@ def initialize(path: Path = DATABASE) -> None:
             connection.execute("ALTER TABLE performances ADD COLUMN closed_by INTEGER")
         if "created_by" not in performance_columns:
             connection.execute("ALTER TABLE performances ADD COLUMN created_by INTEGER")
+        if "ticket_pack" not in performance_columns:
+            connection.execute("ALTER TABLE performances ADD COLUMN ticket_pack INTEGER NOT NULL DEFAULT 0")
         connection.execute("""
             INSERT OR IGNORE INTO performances (theater, show, performance)
             SELECT DISTINCT theater, show, performance FROM requests
@@ -137,6 +139,7 @@ def initialize(path: Path = DATABASE) -> None:
             CREATE TABLE IF NOT EXISTS link_cases (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 request_id INTEGER NOT NULL REFERENCES requests (id),
+                kind TEXT NOT NULL DEFAULT 'link' CHECK (kind IN ('link', 'question')),
                 description TEXT NOT NULL,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 admin_id INTEGER,
@@ -145,9 +148,33 @@ def initialize(path: Path = DATABASE) -> None:
                 answered_at TEXT
             )
         """)
+        case_columns = {column[1] for column in connection.execute("PRAGMA table_info(link_cases)")}
+        if "kind" not in case_columns:
+            connection.execute("ALTER TABLE link_cases ADD COLUMN kind TEXT NOT NULL DEFAULT 'link'")
+        connection.execute("DROP INDEX IF EXISTS one_open_link_case")
         connection.execute("""
-            CREATE UNIQUE INDEX IF NOT EXISTS one_open_link_case
-            ON link_cases (request_id) WHERE answered_at IS NULL
+            CREATE UNIQUE INDEX IF NOT EXISTS one_open_case_per_kind
+            ON link_cases (request_id, kind) WHERE answered_at IS NULL
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS ticket_files (
+                id INTEGER PRIMARY KEY,
+                performance_id INTEGER NOT NULL REFERENCES performances (id),
+                category_key TEXT NOT NULL,
+                file_id TEXT NOT NULL,
+                unique_id TEXT NOT NULL UNIQUE,
+                kind TEXT NOT NULL CHECK (kind IN ('document', 'photo')),
+                request_id INTEGER REFERENCES requests (id),
+                consumed_at INTEGER,
+                delivery_status TEXT CHECK (delivery_status IN ('pending', 'sending', 'sent', 'failed'))
+            )
+        """)
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS ticket_files_category
+            ON ticket_files (performance_id, category_key, consumed_at, request_id)
+        """)
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS ticket_files_request ON ticket_files (request_id)
         """)
 
 
@@ -244,16 +271,20 @@ def sync_inventory(inventory: list[tuple[str, str, str, str, int]], path: Path =
 
 def create_event(
     theater: str, show: str, seance: str, ends_at: int, capacities: dict[str, int], admin_id: int,
-    path: Path = DATABASE,
+    path: Path = DATABASE, *, files: dict[str, list[dict]] | None = None,
 ) -> int | None:
+    if files is not None and (
+        files.keys() != capacities.keys() or any(len(files[label]) != count for label, count in capacities.items())
+    ):
+        raise ValueError("Для каждой категории нужен один файл на билет.")
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("PRAGMA foreign_keys = ON")
         event = connection.execute("""
-            INSERT INTO performances (theater, show, performance, ends_at, created_by)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO performances (theater, show, performance, ends_at, created_by, ticket_pack)
+            VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT (theater, show, performance) DO NOTHING
             RETURNING id
-        """, (theater, show, seance, ends_at, admin_id)).fetchone()
+        """, (theater, show, seance, ends_at, admin_id, files is not None)).fetchone()
         if event is None:
             return None
         number = event[0]
@@ -261,6 +292,14 @@ def create_event(
             INSERT INTO performance_categories (performance_id, category_key, label, capacity)
             VALUES (?, ?, ?, ?)
         """, [(number, category_key(label), label, capacity) for label, capacity in capacities.items()])
+        if files is not None:
+            connection.executemany("""
+                INSERT INTO ticket_files (performance_id, category_key, file_id, unique_id, kind)
+                VALUES (?, ?, ?, ?, ?)
+            """, [
+                (number, category_key(label), file["file_id"], file["unique_id"], file["kind"])
+                for label, documents in files.items() for file in documents
+            ])
         return number
 
 
@@ -293,6 +332,13 @@ def event_inventory(number: int, path: Path = DATABASE) -> list[tuple[str, int, 
             (label, capacity, _remaining(connection, event, key, now))
             for label, capacity, key in categories
         ]
+
+
+def known_ticket_file(unique_id: str, path: Path = DATABASE) -> bool:
+    with closing(sqlite3.connect(path)) as connection:
+        return connection.execute(
+            "SELECT 1 FROM ticket_files WHERE unique_id = ?", (unique_id,)
+        ).fetchone() is not None
 
 
 def _page(
@@ -502,7 +548,8 @@ def reserve_payment(
         now = int(time())
         connection.row_factory = sqlite3.Row
         request = connection.execute("""
-            SELECT requests.*, performances.ends_at, performances.closed_at
+            SELECT requests.*, performances.id AS performance_id, performances.ends_at,
+                   performances.closed_at, performances.ticket_pack
             FROM requests LEFT JOIN performances USING (theater, show, performance)
             WHERE requests.id = ? AND requests.status = 'new'
         """, (number,)).fetchone()
@@ -517,6 +564,20 @@ def reserve_payment(
             raise InventoryNotConfigured
         if request["quantity"] > remaining:
             raise InsufficientTickets(remaining)
+        if request["ticket_pack"]:
+            files = connection.execute("""
+                SELECT ticket_files.id
+                FROM ticket_files LEFT JOIN payments ON payments.request_id = ticket_files.request_id
+                WHERE ticket_files.performance_id = ? AND ticket_files.category_key = ?
+                  AND ticket_files.consumed_at IS NULL
+                  AND (ticket_files.request_id IS NULL OR payments.expires_at <= ?)
+                ORDER BY ticket_files.id LIMIT ?
+            """, (request["performance_id"], request["category_key"], now, request["quantity"])).fetchall()
+            if len(files) < request["quantity"]:
+                raise InsufficientTickets(len(files))
+            connection.executemany(
+                "UPDATE ticket_files SET request_id = ? WHERE id = ?", [(number, row[0]) for row in files]
+            )
         expiry = now + RESERVATION_MINUTES * 60
         if end is not None:
             expiry = min(expiry, end)
@@ -537,7 +598,7 @@ def confirm_demo_payment(number: int, chat_id: int, path: Path = DATABASE) -> st
         now = int(time())
         request = connection.execute("""
             SELECT requests.status, payments.expires_at, payments.confirmed_at,
-                   performances.closed_at, performances.ends_at
+                   performances.closed_at, performances.ends_at, performances.ticket_pack, requests.quantity
             FROM requests JOIN payments ON payments.request_id = requests.id
             LEFT JOIN performances USING (theater, show, performance)
             WHERE requests.id = ? AND requests.chat_id = ? AND payments.mode = 'demo'
@@ -554,6 +615,13 @@ def confirm_demo_payment(number: int, chat_id: int, path: Path = DATABASE) -> st
         if now >= request["expires_at"] or request["closed_at"] is not None or (end is not None and now >= end):
             connection.execute("UPDATE requests SET status = 'payment_expired' WHERE id = ?", (number,))
             return "expired"
+        if request["ticket_pack"]:
+            updated = connection.execute("""
+                UPDATE ticket_files SET consumed_at = ?, delivery_status = 'pending'
+                WHERE request_id = ? AND consumed_at IS NULL
+            """, (now, number))
+            if updated.rowcount != request["quantity"]:
+                raise sqlite3.IntegrityError("Не удалось подтвердить резерв файлов для всех билетов.")
         connection.execute("UPDATE payments SET confirmed_at = ? WHERE request_id = ?", (now, number))
         connection.execute("UPDATE requests SET status = 'accepted' WHERE id = ?", (number,))
         return "confirmed"

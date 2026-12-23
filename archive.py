@@ -36,7 +36,8 @@ def prepare_history(connection: sqlite3.Connection) -> None:
             decision_json TEXT NOT NULL,
             archive_reason TEXT NOT NULL DEFAULT 'completed',
             payment_json TEXT,
-            link_cases_json TEXT
+            link_cases_json TEXT,
+            ticket_files_json TEXT
         )
     """)
     columns = {column[1] for column in connection.execute("PRAGMA history.table_info(archived_requests)")}
@@ -48,6 +49,8 @@ def prepare_history(connection: sqlite3.Connection) -> None:
         connection.execute("ALTER TABLE history.archived_requests ADD COLUMN payment_json TEXT")
     if "link_cases_json" not in columns:
         connection.execute("ALTER TABLE history.archived_requests ADD COLUMN link_cases_json TEXT")
+    if "ticket_files_json" not in columns:
+        connection.execute("ALTER TABLE history.archived_requests ADD COLUMN ticket_files_json TEXT")
     connection.execute("""
         CREATE TABLE IF NOT EXISTS history.archived_events (
             id INTEGER PRIMARY KEY,
@@ -63,18 +66,21 @@ def move_requests(connection: sqlite3.Connection, rows: list[sqlite3.Row], reaso
         decision = connection.execute("SELECT * FROM decisions WHERE request_id = ?", (number,)).fetchone()
         payment = connection.execute("SELECT * FROM payments WHERE request_id = ?", (number,)).fetchone()
         link_cases = connection.execute("SELECT * FROM link_cases WHERE request_id = ? ORDER BY id", (number,)).fetchall()
+        files = connection.execute("SELECT * FROM ticket_files WHERE request_id = ? ORDER BY id", (number,)).fetchall()
         if decision is None and row["status"] == "accepted":
             raise sqlite3.IntegrityError(f"У одобренной заявки #{number} отсутствует решение.")
         request_json = json.dumps(dict(row), ensure_ascii=False)
         decision_json = json.dumps(dict(decision) if decision else None, ensure_ascii=False)
         connection.execute("""
             INSERT INTO history.archived_requests (
-                id, request_json, decision_json, archive_reason, payment_json, link_cases_json
-            ) VALUES (?, ?, ?, ?, ?, ?)
+                id, request_json, decision_json, archive_reason, payment_json, link_cases_json, ticket_files_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
         """, (
             number, request_json, decision_json, reason, json.dumps(dict(payment)) if payment else None,
             json.dumps([dict(case) for case in link_cases], ensure_ascii=False),
+            json.dumps([dict(file) for file in files], ensure_ascii=False),
         ))
+        connection.execute("UPDATE ticket_files SET request_id = NULL WHERE request_id = ?", (number,))
         connection.execute("DELETE FROM link_cases WHERE request_id = ?", (number,))
         connection.execute("DELETE FROM payments WHERE request_id = ?", (number,))
         connection.execute("DELETE FROM decisions WHERE request_id = ?", (number,))

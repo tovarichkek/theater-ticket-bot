@@ -1,13 +1,17 @@
+import sqlite3
 from time import time
 
-from aiogram import F, Router
+from aiogram import Bot, F, Router
+from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, StateFilter
 from aiogram.filters.callback_data import CallbackData
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from pydantic import Field
 
+from archive import archive_lock
 from database import cancel_request, confirm_demo_payment, get_request, is_current_approval, student_requests
-from support_store import can_replace_link, latest_case
+from support_store import can_replace_link, latest_cases
+from tickets import deliver_tickets, order_tickets
 from ui import MY_REQUESTS, PAGE_SIZE, REAPPLY, STATUS_LABELS, page_markup, page_title, result_text, summary, update_card
 
 router = Router()
@@ -126,33 +130,62 @@ async def open_request(callback: CallbackQuery, callback_data: StudentView) -> N
                 text += f"\n{request['link']}"
         if can_replace_link(request):
             rows.insert(-1, [button("Проблема со ссылкой", "link_issue", request["id"])])
-        case = latest_case(request["id"])
-        if case:
+        if status != "cancelled":
+            rows.insert(-1, [button("Вопрос по заявке", "ask", request["id"])])
+        if status == "accepted" and order_tickets(request["id"], callback.from_user.id):
+            rows.insert(0, [button("Получить билеты", "tickets", request["id"])])
+        for case in latest_cases(request["id"]):
+            subject = "Обращение по ссылке" if case["kind"] == "link" else "Вопрос по заявке"
             text += (
-                f"\n\nОтвет по обращению #{case['id']}\n{case['answer']}"
-                if case["answer"] else f"\n\nОбращение #{case['id']} по ссылке ждёт ответа."
+                f"\n\n{subject} #{case['id']} · ответ\n{case['answer']}"
+                if case["answer"] else f"\n\n{subject} #{case['id']} ждёт ответа."
             )
     await update_card(callback, text, InlineKeyboardMarkup(inline_keyboard=rows))
 
 
 @router.callback_query(StudentView.filter(F.view == "demo_payment"))
-async def mark_demo_payment(callback: CallbackQuery, callback_data: StudentView) -> None:
+async def mark_demo_payment(callback: CallbackQuery, callback_data: StudentView, bot: Bot) -> None:
     number = callback_data.number
-    result = confirm_demo_payment(number, callback.from_user.id)
-    if result == "confirmed":
-        await callback.answer("Демо-оплата подтверждена.")
-        if isinstance(callback.message, Message):
-            await callback.message.answer(
-                f"Сервис подтвердил оплату (демо). Заявка #{number} одобрена.",
-                reply_markup=approval_shortcut(),
-            )
-    else:
-        messages = {
-            "confirmed_before": "Оплата уже подтверждена. Заявка есть в «Моих одобренных заявках».",
-            "expired": "Срок брони истёк. Можно подать новую заявку.",
-            "unavailable": "Оплата по этой заявке недоступна.",
-        }
-        await callback.answer(messages[result], show_alert=True)
+    async with archive_lock:
+        try:
+            result = confirm_demo_payment(number, callback.from_user.id)
+        except sqlite3.IntegrityError:
+            await callback.answer("Не удалось подтвердить комплект билетов. Напишите активисту через «Вопрос по заявке».",
+                                  show_alert=True)
+            return
+        if result != "confirmed":
+            messages = {
+                "confirmed_before": "Оплата уже подтверждена. Заявка есть в «Моих одобренных заявках».",
+                "expired": "Срок брони истёк. Можно подать новую заявку.",
+                "unavailable": "Оплата по этой заявке недоступна.",
+            }
+            await callback.answer(messages[result], show_alert=True)
+            return
+        try:
+            await callback.answer("Демо-оплата подтверждена.")
+            if isinstance(callback.message, Message):
+                await callback.message.answer(
+                    f"Сервис подтвердил оплату (демо). Заявка #{number} одобрена.",
+                    reply_markup=approval_shortcut(),
+                )
+        except TelegramAPIError:
+            # The confirmed payment and tickets remain available from the request card.
+            pass
+        delivery = await deliver_tickets(bot, number, callback.from_user.id)
+    if delivery and isinstance(callback.message, Message):
+        await callback.message.answer(delivery)
+
+
+@router.callback_query(StudentView.filter(F.view == "tickets"))
+async def retrieve_tickets(callback: CallbackQuery, callback_data: StudentView, bot: Bot) -> None:
+    await callback.answer()
+    user = callback.from_user.id
+    number = callback_data.number
+    async with archive_lock:
+        request = owned_request(number, user)
+        delivery = await deliver_tickets(bot, number, user) if is_current_approval(request) else None
+    if isinstance(callback.message, Message):
+        await callback.message.answer(delivery or "Для этой заявки сейчас нет доступных файлов билетов.")
 
 
 @router.callback_query(StudentView.filter(F.view == "cancel"))

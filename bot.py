@@ -38,6 +38,7 @@ PUBLIC_COMMANDS = [
     BotCommand(command="my", description="Посмотреть свои заявки"),
     BotCommand(command="myapproved", description="Посмотреть свои одобренные заявки"),
     BotCommand(command="link", description="Сообщить о проблеме со ссылкой"),
+    BotCommand(command="ask", description="Задать вопрос по заявке"),
     BotCommand(command="myid", description="Показать ваш Telegram ID"),
     BotCommand(command="cancel", description="Отменить текущее действие"),
 ]
@@ -47,7 +48,7 @@ ADMIN_COMMANDS = [
     BotCommand(command="events", description="Посмотреть и закрыть сеанс"),
     BotCommand(command="newevent", description="Создать сеанс и указать запас билетов"),
     BotCommand(command="request", description="Открыть заявку по номеру"),
-    BotCommand(command="support", description="Посмотреть обращения по ссылкам"),
+    BotCommand(command="support", description="Посмотреть обращения студентов"),
     BotCommand(command="report", description="Получить сводку для администрации"),
 ]
 

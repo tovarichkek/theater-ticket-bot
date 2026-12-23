@@ -17,6 +17,10 @@ student_router.message.filter(F.chat.type == "private")
 student_router.callback_query.filter(F.message.chat.type == "private")
 admin_router = Router()
 CONFIRM_REPLY = "Отправить ответ"
+LINK_BROKEN = "Ссылка не открывается"
+LINK_REPLACEMENT = "Запросить новую ссылку"
+DESCRIBE_ISSUE = "Описать проблему"
+TITLES = {"link": "Проблема со ссылкой", "question": "Вопрос по заявке"}
 MAX_MESSAGE = 700
 plain_text = F.text & ~F.text.startswith("/") & (F.text != CANCEL)
 
@@ -41,25 +45,37 @@ def button(text: str, action: str, number: int = 0, page: int = 0) -> InlineKeyb
     return InlineKeyboardButton(text=text, callback_data=SupportView(action=action, number=number, page=page).pack())
 
 
-async def begin_issue(message: Message, state: FSMContext, number: int, chat_id: int) -> None:
-    if not can_replace_link(owned_request(number, chat_id)):
+async def begin_issue(message: Message, state: FSMContext, number: int, chat_id: int, kind: str) -> None:
+    request = owned_request(number, chat_id)
+    if request is None or request["status"] == "cancelled":
+        await message.answer("Выберите свою заявку в разделе «Мои заявки».")
+        return
+    if kind == "link" and not can_replace_link(request):
         await message.answer("Сообщить о ссылке можно из своей заявки с действующей бронью или одобрением.")
         return
-    case = latest_case(number)
+    case = latest_case(number, kind=kind)
     if case and case["answer"] is None:
-        await message.answer(f"Обращение #{case['id']} по этой заявке уже ждёт ответа.")
+        await message.answer(f"Обращение #{case['id']} такого типа уже ждёт ответа.")
         return
-    await state.set_data({"request_number": number})
+    await state.set_data({"request_number": number, "kind": kind})
     await state.set_state(LinkIssue.description)
-    await message.answer(f"Расскажите, что не работает со ссылкой в заявке #{number}.", reply_markup=keyboard(CANCEL))
+    if kind == "link":
+        await message.answer(
+            f"Что случилось со ссылкой в заявке #{number}? Выберите вариант или напишите своими словами.",
+            reply_markup=keyboard(LINK_BROKEN, LINK_REPLACEMENT, DESCRIBE_ISSUE, CANCEL),
+        )
+    else:
+        await message.answer(f"Напишите вопрос по заявке #{number}. Активист ответит здесь.",
+                             reply_markup=keyboard(CANCEL))
 
 
-@student_router.message(Command("link"))
+@student_router.message(Command("link", "ask"))
 async def request_link_help(message: Message, state: FSMContext, command: CommandObject) -> None:
+    kind = "link" if command.command == "link" else "question"
     if not command.args:
         text, markup = application_list(message.chat.id, 0)
         await message.answer(
-            f"Откройте нужную заявку и нажмите «Проблема со ссылкой».\n\n{text}",
+            f"Откройте нужную заявку и нажмите «{TITLES[kind]}».\n\n{text}",
             reply_markup=markup,
         )
         return
@@ -68,16 +84,17 @@ async def request_link_help(message: Message, state: FSMContext, command: Comman
         if not 1 <= number < 2**63:
             raise ValueError
     except ValueError:
-        await message.answer("Укажите номер заявки, например /link 1.")
+        await message.answer(f"Укажите номер заявки, например /{command.command} 1.")
         return
-    await begin_issue(message, state, number, message.chat.id)
+    await begin_issue(message, state, number, message.chat.id, kind)
 
 
-@student_router.callback_query(StudentView.filter(F.view == "link_issue"))
+@student_router.callback_query(StudentView.filter(F.view.in_({"link_issue", "ask"})))
 async def issue_from_card(callback: CallbackQuery, callback_data: StudentView, state: FSMContext) -> None:
     await callback.answer()
     if isinstance(callback.message, Message):
-        await begin_issue(callback.message, state, callback_data.number, callback.from_user.id)
+        kind = "link" if callback_data.view == "link_issue" else "question"
+        await begin_issue(callback.message, state, callback_data.number, callback.from_user.id, kind)
 
 
 @student_router.message(LinkIssue.description, plain_text)
@@ -86,11 +103,16 @@ async def submit_issue(message: Message, state: FSMContext) -> None:
     if not 1 <= len(description) <= MAX_MESSAGE:
         await message.answer(f"Опишите проблему текстом до {MAX_MESSAGE} символов.")
         return
-    number = (await state.get_data())["request_number"]
-    result = open_case(number, message.chat.id, description)
+    draft = await state.get_data()
+    if draft["kind"] == "link" and description == DESCRIBE_ISSUE:
+        await message.answer("Опишите проблему своими словами. Можно указать, что вы видите при открытии ссылки.",
+                             reply_markup=keyboard(CANCEL))
+        return
+    number = draft["request_number"]
+    result = open_case(number, message.chat.id, description, kind=draft["kind"])
     await state.clear()
     if result is None:
-        response = "Заявка больше недоступна для замены ссылки."
+        response = "Заявка больше недоступна для этого обращения."
     else:
         case_number, created = result
         response = (
@@ -103,11 +125,11 @@ async def submit_issue(message: Message, state: FSMContext) -> None:
 def cases_page(index: int):
     rows, index, pages, total = open_cases(index, PAGE_SIZE)
     if not rows:
-        return "Открытых обращений по ссылкам пока нет.", None
+        return "Открытых обращений пока нет.", None
     items = [
-        button(f"Обращение #{row['id']} · заявка #{row['request_id']}", "open", row["id"]) for row in rows
+        button(f"#{row['id']} · {TITLES[row['kind']]} · заявка #{row['request_id']}", "open", row["id"]) for row in rows
     ]
-    return page_title("Проблемы со ссылками", index, pages, total), page_markup(
+    return page_title("Обращения по заявкам", index, pages, total), page_markup(
         items, index, pages, lambda label, page: button(label, "list", page=page),
     )
 
@@ -130,11 +152,12 @@ async def show_case(callback: CallbackQuery, callback_data: SupportView) -> None
     if case is None or case["answered_at"] is not None:
         await callback.answer("Обращение уже обработано или в архиве.", show_alert=True)
         return
-    text = f"Обращение #{case['id']} к заявке #{case['request_id']}\n\n{case['description']}"
+    text = f"{TITLES[case['kind']]} · обращение #{case['id']} к заявке #{case['request_id']}\n\n{case['description']}"
     text += f"\n\nКарточка заявки — /request {case['request_id']}"
-    markup = InlineKeyboardMarkup(inline_keyboard=[
-        [button("Дать новую ссылку", "replace", case["id"])],
-        [button("Ответить без новой ссылки", "reply", case["id"])],
+    actions = [[button("Дать новую ссылку", "replace", case["id"])]] if case["kind"] == "link" else []
+    answer_label = "Ответить без новой ссылки" if case["kind"] == "link" else "Ответить"
+    markup = InlineKeyboardMarkup(inline_keyboard=actions + [
+        [button(answer_label, "reply", case["id"])],
         [button("← Обращения", "list")],
     ])
     await update_card(callback, text, markup)
@@ -145,6 +168,9 @@ async def start_reply(callback: CallbackQuery, callback_data: SupportView, state
     case = get_case(callback_data.number)
     if case is None or case["answered_at"] is not None:
         await callback.answer("Обращение уже обработано или в архиве.", show_alert=True)
+        return
+    if callback_data.action == "replace" and case["kind"] != "link":
+        await callback.answer("На вопрос можно отправить текстовый ответ.", show_alert=True)
         return
     await callback.answer()
     if isinstance(callback.message, Message):

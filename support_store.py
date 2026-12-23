@@ -26,37 +26,52 @@ def can_replace_link(request: sqlite3.Row | None) -> bool:
     )
 
 
-def open_case(number: int, chat_id: int, description: str, path: Path = DATABASE) -> tuple[int, bool] | None:
+def open_case(
+    number: int, chat_id: int, description: str, path: Path = DATABASE, *, kind: str = "link"
+) -> tuple[int, bool] | None:
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         connection.execute("BEGIN IMMEDIATE")
         request = connection.execute(LINK_REQUEST, (number,)).fetchone()
-        if not can_replace_link(request) or request["chat_id"] != chat_id:
+        if request is None or request["chat_id"] != chat_id or request["status"] == "cancelled":
+            return None
+        if kind == "link" and not can_replace_link(request):
             return None
         existing = connection.execute(
-            "SELECT id FROM link_cases WHERE request_id = ? AND answered_at IS NULL", (number,)
+            "SELECT id FROM link_cases WHERE request_id = ? AND kind = ? AND answered_at IS NULL", (number, kind)
         ).fetchone()
         if existing:
             return existing[0], False
-        number = connection.execute(
-            "INSERT INTO link_cases (request_id, description) VALUES (?, ?) RETURNING id", (number, description)
+        case_number = connection.execute(
+            "INSERT INTO link_cases (request_id, kind, description) VALUES (?, ?, ?) RETURNING id",
+            (number, kind, description),
         ).fetchone()[0]
-        return number, True
+        return case_number, True
 
 
-def latest_case(request_number: int, path: Path = DATABASE) -> sqlite3.Row | None:
+def latest_case(request_number: int, path: Path = DATABASE, *, kind: str = "link") -> sqlite3.Row | None:
     with closing(sqlite3.connect(path)) as connection:
         connection.row_factory = sqlite3.Row
         return connection.execute("""
             SELECT id, answer, replacement_link FROM link_cases
-            WHERE request_id = ? ORDER BY id DESC LIMIT 1
-        """, (request_number,)).fetchone()
+            WHERE request_id = ? AND kind = ? ORDER BY id DESC LIMIT 1
+        """, (request_number, kind)).fetchone()
+
+
+def latest_cases(request_number: int, path: Path = DATABASE) -> list[sqlite3.Row]:
+    with closing(sqlite3.connect(path)) as connection:
+        connection.row_factory = sqlite3.Row
+        return connection.execute("""
+            SELECT id, kind, answer, replacement_link FROM link_cases
+            WHERE id IN (SELECT MAX(id) FROM link_cases WHERE request_id = ? GROUP BY kind)
+            ORDER BY id
+        """, (request_number,)).fetchall()
 
 
 def open_cases(index: int, limit: int, path: Path = DATABASE):
     return _page("""
-        SELECT id, request_id FROM link_cases WHERE answered_at IS NULL ORDER BY id
+        SELECT id, request_id, kind FROM link_cases WHERE answered_at IS NULL ORDER BY id
     """, (), index, limit, path)
 
 
@@ -79,7 +94,7 @@ def answer_case(
         connection.execute("BEGIN IMMEDIATE")
         connection.row_factory = sqlite3.Row
         case = connection.execute(
-            "SELECT request_id FROM link_cases WHERE id = ? AND answered_at IS NULL", (case_number,)
+            "SELECT request_id, kind FROM link_cases WHERE id = ? AND answered_at IS NULL", (case_number,)
         ).fetchone()
         if case is None:
             return None
@@ -88,7 +103,7 @@ def answer_case(
         if request is None:
             return None
         if link:
-            if not can_replace_link(request):
+            if case["kind"] != "link" or not can_replace_link(request):
                 raise LinkNoLongerAvailable
             if request["status"] == "awaiting_payment":
                 connection.execute("UPDATE payments SET link = ? WHERE request_id = ?", (link, number))

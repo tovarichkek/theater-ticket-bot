@@ -1,4 +1,6 @@
+import sqlite3
 from datetime import datetime
+from pathlib import PurePath
 from time import time
 
 from aiogram import F, Router
@@ -8,11 +10,13 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
 from catalog import category_key
-from database import create_event
+from database import create_event, known_ticket_file
 from ui import APPLY, CANCEL, MY_REQUESTS, keyboard
 
 CREATE_EVENT = "admin_create_event"
 CONFIRM_EVENT = "Создать сеанс"
+CONTINUE_UPLOAD = "Продолжить"
+MAX_FILE_SIZE = 50 * 1024 * 1024
 router = Router()
 
 
@@ -22,6 +26,7 @@ class EventDraft(StatesGroup):
     seance = State()
     end = State()
     capacities = State()
+    tickets = State()
     confirm = State()
 
 
@@ -106,9 +111,65 @@ async def record_capacities(message: Message, state: FSMContext) -> None:
     except ValueError:
         await message.answer("Введите до 20 разных категорий в формате «Партер | 12». Количество от 1 до 10000.")
         return
-    draft = await state.update_data(capacities=capacities)
+    draft = await state.update_data(capacities=capacities, files={label: [] for label in capacities}, category_index=0)
+    await state.set_state(EventDraft.tickets)
+    await prompt_files(message, draft)
+
+
+async def prompt_files(message: Message, draft: dict) -> None:
+    category = list(draft["capacities"])[draft["category_index"]]
+    quantity = draft["capacities"][category]
+    await message.answer(
+        f"Загрузите билеты категории «{category}» — {quantity} файлов. Один PDF или PNG на билет. "
+        "Можно отправить несколько файлов сразу. После загрузки всей категории нажмите «Продолжить».",
+        reply_markup=keyboard(CONTINUE_UPLOAD, CANCEL),
+    )
+
+
+@router.message(EventDraft.tickets, F.document | F.photo)
+async def collect_ticket_file(message: Message, state: FSMContext) -> None:
+    uploaded = message.document or message.photo[-1]
+    if message.document and PurePath(uploaded.file_name or "").suffix.lower() not in {".pdf", ".png"}:
+        await message.answer("Пришлите PDF или PNG. Для PNG в исходном качестве отправьте изображение файлом.")
+        return
+    if uploaded.file_size is not None and uploaded.file_size > MAX_FILE_SIZE:
+        await message.answer("Каждый билет должен быть файлом до 50 МБ.")
+        return
+    draft = await state.get_data()
+    category = list(draft["capacities"])[draft["category_index"]]
+    files = draft["files"]
+    expected = draft["capacities"][category]
+    if len(files[category]) >= expected:
+        await message.answer("Билеты этой категории загружены. Нажмите «Продолжить».")
+        return
+    unique_id = uploaded.file_unique_id
+    if known_ticket_file(unique_id) or any(file["unique_id"] == unique_id for group in files.values() for file in group):
+        await message.answer("Этот файл уже загружен. Пришлите следующий билет.")
+        return
+    files[category].append({
+        "file_id": uploaded.file_id, "unique_id": unique_id, "kind": "document" if message.document else "photo",
+    })
+    await state.update_data(files=files)
+    uploaded_count = len(files[category])
+    if uploaded_count in {1, expected} or uploaded_count % 10 == 0:
+        await message.answer(f"«{category}» — получено {uploaded_count} из {expected}.")
+
+
+@router.message(EventDraft.tickets, F.text == CONTINUE_UPLOAD)
+async def next_ticket_category(message: Message, state: FSMContext) -> None:
+    draft = await state.get_data()
+    index = draft["category_index"]
+    category = list(draft["capacities"])[index]
+    missing = draft["capacities"][category] - len(draft["files"][category])
+    if missing:
+        await message.answer(f"Для категории «{category}» осталось загрузить файлов: {missing}.")
+        return
+    if index + 1 < len(draft["capacities"]):
+        await prompt_files(message, await state.update_data(category_index=index + 1))
+        return
     await state.set_state(EventDraft.confirm)
-    places = "\n".join(f"{label} — {capacity} бил." for label, capacity in capacities.items())
+    places = "\n".join(f"{label} — {count} бил., файлов {len(draft['files'][label])}"
+                       for label, count in draft["capacities"].items())
     await message.answer(
         f"{draft['theater']}\n{draft['show']} · {draft['seance']}\n"
         f"Окончание — {draft['end_label']}\n\n{places}",
@@ -123,9 +184,16 @@ async def confirm_event(message: Message, state: FSMContext) -> None:
         await state.set_state(EventDraft.end)
         await message.answer("Время окончания уже прошло. Введите будущую дату.", reply_markup=keyboard(CANCEL))
         return
-    result = create_event(
-        draft["theater"], draft["show"], draft["seance"], draft["ends_at"], draft["capacities"], message.from_user.id,
-    )
+    try:
+        result = create_event(
+            draft["theater"], draft["show"], draft["seance"], draft["ends_at"], draft["capacities"],
+            message.from_user.id, files=draft["files"],
+        )
+    except sqlite3.IntegrityError:
+        await state.clear()
+        await message.answer("Один из файлов уже добавлен в другой сеанс. Начните заново через /newevent.",
+                             reply_markup=keyboard(APPLY, MY_REQUESTS))
+        return
     await state.clear()
     if result is None:
         await message.answer("Такой сеанс уже есть. Откройте /events.", reply_markup=keyboard(APPLY, MY_REQUESTS))
