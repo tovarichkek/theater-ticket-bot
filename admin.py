@@ -1,5 +1,4 @@
 import logging
-from urllib.parse import urlsplit
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import (
@@ -22,7 +21,7 @@ from ui import APPLY, CANCEL, REAPPLY, keyboard, summary
 CONFIRM_DECISION = "Подтвердить решение"
 MAX_COMMENT = 700
 NO_LINK_PREVIEW = LinkPreviewOptions(is_disabled=True)
-ACTION_LABELS = {"accepted": "Принять", "rejected": "Отклонить", "removed": "Удалить"}
+ACTION_LABELS = {"accepted": "Принять", "rejected": "Отклонить"}
 STATUS_LABELS = {
     "new": "ждёт обработки",
     "accepted": "принята",
@@ -48,7 +47,6 @@ router.callback_query.filter(F.message.chat.type == "private", IsAdmin())
 
 
 class Review(StatesGroup):
-    link = State()
     comment = State()
     confirm = State()
 
@@ -71,10 +69,12 @@ def read_number(raw: str, allow_zero: bool = False) -> int:
 
 
 def result_text(request) -> str:
+    if request["status"] == "rejected":
+        return f"Вашу заявку отклонили по следующей причине: {request['comment']}"
     text = f"Заявка #{request['id']} {STATUS_LABELS[request['status']]}.\n\n{request['comment']}"
     if request["link"]:
-        return f"{text}\n\nСсылка для оформления\n{request['link']}"
-    return f"{text}\n\nЕсли вам подходит другой вариант, подайте новую заявку."
+        return f"{text}\n\n{request['link']}"
+    return text
 
 
 async def show_request(message: Message, number: int) -> None:
@@ -144,41 +144,16 @@ async def start_review(callback: CallbackQuery, callback_data: RequestAction, st
         await show_request(callback.message, number)
         return
     action = callback_data.action
-    await state.set_data({"number": number, "action": action, "link": None})
+    await state.set_data({"number": number, "action": action})
+    await state.set_state(Review.comment)
     if action == "accepted":
-        await state.set_state(Review.link)
-        prompt = f"Пришлите ссылку для оформления билетов по заявке #{number}."
+        prompt = f"Напишите сообщение для студента по заявке #{number}."
     else:
-        await state.set_state(Review.comment)
-        prompt = (
-            f"Напишите студенту, почему заявка #{number} не прошла. "
-            "Если доступен другой вариант, укажите его."
-        )
+        prompt = f"Напишите причину отклонения заявки #{number}."
     await callback.message.answer(prompt, reply_markup=keyboard(CANCEL))
 
 
-def valid_link(text: str) -> bool:
-    if not text or len(text) > 500 or any(character.isspace() for character in text):
-        return False
-    try:
-        parsed = urlsplit(text)
-        return parsed.scheme in {"https", "http"} and bool(parsed.hostname)
-    except ValueError:
-        return False
-
-
 review_text = F.text & ~F.text.startswith("/") & (F.text != CANCEL)
-
-
-@router.message(Review.link, review_text)
-async def record_link(message: Message, state: FSMContext) -> None:
-    link = (message.text or "").strip()
-    if not valid_link(link):
-        await message.answer("Введите одну ссылку, которая начинается с https:// или http://.")
-        return
-    await state.update_data(link=link)
-    await state.set_state(Review.comment)
-    await message.answer("Напишите инструкцию для студента.")
 
 
 @router.message(Review.comment, review_text)
@@ -189,7 +164,7 @@ async def record_comment(message: Message, state: FSMContext) -> None:
         return
     draft = await state.update_data(comment=comment)
     await state.set_state(Review.confirm)
-    preview = result_text({"id": draft["number"], "status": draft["action"], **draft})
+    preview = result_text({"id": draft["number"], "status": draft["action"], "link": None, **draft})
     await message.answer(
         f"Проверьте сообщение перед отправкой\n\n{preview}",
         reply_markup=keyboard(CONFIRM_DECISION, CANCEL),
@@ -225,7 +200,7 @@ async def send_result(bot: Bot, number: int) -> str:
 async def confirm_review(message: Message, state: FSMContext, bot: Bot) -> None:
     draft = await state.get_data()
     number = draft["number"]
-    saved = save_decision(number, message.from_user.id, draft["action"], draft["comment"], draft["link"])
+    saved = save_decision(number, message.from_user.id, draft["action"], draft["comment"])
     await state.clear()
     if not saved:
         await message.answer("Заявка уже обработана.", reply_markup=keyboard(APPLY))

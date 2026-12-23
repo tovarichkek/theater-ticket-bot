@@ -104,7 +104,8 @@ async def help_commands(message: Message, admin_ids: set[int]) -> None:
     lines = [f"/{item.command} — {item.description}" for item in commands]
     if is_admin:
         lines.append("\nПример открытия по номеру — /request 1.")
-    await message.answer("\n".join(lines))
+    lines.append("\nПо всем техническим проблемам и предложениям по сотрудничеству пишите https://t.me/tovarich_kek")
+    await message.answer("\n".join(lines), link_preview_options={"is_disabled": True})
 
 
 @router.message(Command("queue", "request"))

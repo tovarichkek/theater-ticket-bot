@@ -78,9 +78,9 @@ def get_request(number: int, path: Path = DATABASE) -> sqlite3.Row | None:
 
 
 def save_decision(
-    number: int, admin_id: int, status: str, comment: str, link: str | None, path: Path = DATABASE
+    number: int, admin_id: int, status: str, comment: str, path: Path = DATABASE
 ) -> bool:
-    if status not in {"accepted", "rejected", "removed"}:
+    if status not in {"accepted", "rejected"}:
         raise ValueError("Invalid request status")
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("PRAGMA foreign_keys = ON")
@@ -90,9 +90,9 @@ def save_decision(
         if not result.rowcount:
             return False
         connection.execute("""
-            INSERT INTO decisions (request_id, admin_id, comment, link)
-            VALUES (?, ?, ?, ?)
-        """, (number, admin_id, comment, link))
+            INSERT INTO decisions (request_id, admin_id, comment)
+            VALUES (?, ?, ?)
+        """, (number, admin_id, comment))
         return True
 
 
