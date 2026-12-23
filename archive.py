@@ -27,33 +27,79 @@ def archive_transaction(database: Path, archive: Path):
         yield connection
 
 
+def prepare_history(connection: sqlite3.Connection) -> None:
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS history.archived_requests (
+            id INTEGER PRIMARY KEY,
+            archived_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            request_json TEXT NOT NULL,
+            decision_json TEXT NOT NULL,
+            archive_reason TEXT NOT NULL DEFAULT 'completed'
+        )
+    """)
+    columns = {column[1] for column in connection.execute("PRAGMA history.table_info(archived_requests)")}
+    if "archive_reason" not in columns:
+        connection.execute("""
+            ALTER TABLE history.archived_requests ADD COLUMN archive_reason TEXT NOT NULL DEFAULT 'completed'
+        """)
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS history.archived_events (
+            id INTEGER PRIMARY KEY,
+            archived_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            event_json TEXT NOT NULL
+        )
+    """)
+
+
+def move_requests(connection: sqlite3.Connection, rows: list[sqlite3.Row], reason: str) -> int:
+    for row in rows:
+        number = row["id"]
+        decision = connection.execute("SELECT * FROM decisions WHERE request_id = ?", (number,)).fetchone()
+        if decision is None and row["status"] == "accepted":
+            raise sqlite3.IntegrityError(f"У одобренной заявки #{number} отсутствует решение.")
+        request_json = json.dumps(dict(row), ensure_ascii=False)
+        decision_json = json.dumps(dict(decision) if decision else None, ensure_ascii=False)
+        connection.execute("""
+            INSERT INTO history.archived_requests (id, request_json, decision_json, archive_reason)
+            VALUES (?, ?, ?, ?)
+        """, (number, request_json, decision_json, reason))
+        connection.execute("DELETE FROM decisions WHERE request_id = ?", (number,))
+        connection.execute("DELETE FROM requests WHERE id = ?", (number,))
+    return len(rows)
+
+
 def archive_expired(
     database: Path = DATABASE, archive: Path = ARCHIVE, *, now: int | None = None
 ) -> int:
     now = int(time()) if now is None else now
     with archive_transaction(database, archive) as connection:
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS history.archived_requests (
-                id INTEGER PRIMARY KEY,
-                archived_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                request_json TEXT NOT NULL,
-                decision_json TEXT NOT NULL
-            )
-        """)
+        prepare_history(connection)
         rows = connection.execute("""
             SELECT requests.*, performances.ends_at
             FROM requests JOIN performances USING (theater, show, performance)
             WHERE requests.status = 'accepted' AND performances.ends_at <= ?
             ORDER BY requests.id
         """, (now,)).fetchall()
-        for row in rows:
-            number = row["id"]
-            decision = connection.execute("SELECT * FROM decisions WHERE request_id = ?", (number,)).fetchone()
-            if decision is None:
-                raise sqlite3.IntegrityError(f"У одобренной заявки #{number} отсутствует решение.")
-            connection.execute("""
-                INSERT INTO history.archived_requests (id, request_json, decision_json) VALUES (?, ?, ?)
-            """, (number, json.dumps(dict(row), ensure_ascii=False), json.dumps(dict(decision), ensure_ascii=False)))
-            connection.execute("DELETE FROM decisions WHERE request_id = ?", (number,))
-            connection.execute("DELETE FROM requests WHERE id = ?", (number,))
-        return len(rows)
+        return move_requests(connection, rows, "completed")
+
+
+def close_event(number: int, admin_id: int, database: Path = DATABASE, archive: Path = ARCHIVE) -> int | None:
+    with archive_transaction(database, archive) as connection:
+        event = connection.execute("""
+            UPDATE performances SET closed_at = ?, closed_by = ?
+            WHERE id = ? AND closed_at IS NULL
+            RETURNING *
+        """, (int(time()), admin_id, number)).fetchone()
+        if event is None:
+            return None
+        prepare_history(connection)
+        connection.execute("""
+            INSERT INTO history.archived_events (id, event_json) VALUES (?, ?)
+        """, (number, json.dumps(dict(event), ensure_ascii=False)))
+        rows = connection.execute("""
+            SELECT requests.*, performances.ends_at
+            FROM requests JOIN performances USING (theater, show, performance)
+            WHERE performances.id = ?
+            ORDER BY requests.id
+        """, (number,)).fetchall()
+        return move_requests(connection, rows, "event_closed")

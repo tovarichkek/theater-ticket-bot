@@ -1,4 +1,6 @@
+import asyncio
 import logging
+import sqlite3
 from time import time
 
 from aiogram import Bot, F, Router
@@ -16,10 +18,10 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
 from pydantic import Field
 
-from archive import archive_lock
+from archive import archive_lock, close_event
 from database import (
     approved_performances, approved_requests, approved_theaters, begin_delivery, finish_delivery,
-    get_performance, get_request, new_requests, save_decision,
+    event_theaters, events, get_performance, get_request, new_requests, save_decision,
 )
 from ui import (
     APPLY, CANCEL, MY_REQUESTS, PAGE_SIZE, REAPPLY, STATUS_LABELS, keyboard, page_markup,
@@ -85,6 +87,7 @@ def read_number(raw: str, allow_zero: bool = False) -> int:
 def can_contact(request) -> bool:
     return (
         request is not None and request["status"] == "accepted"
+        and request["closed_at"] is None
         and (request["ends_at"] is None or request["ends_at"] > int(time()))
     )
 
@@ -96,6 +99,8 @@ async def show_request(message: Message, number: int) -> None:
         return
     status = request["status"]
     text = f"Заявка #{number} {STATUS_LABELS[status]}.\n\n{summary(request)}"
+    if request["membership_confirmed"]:
+        text += "\nЧленство в профсоюзе — студент отметил в анкете. Проверка пока тестовая."
     buttons = []
     if status == "new":
         buttons = [[button(label, number, action)] for action, label in ACTION_LABELS.items()]
@@ -125,10 +130,19 @@ def queue_page(after: int, index: int):
 
 def approved_page(view: str, number: int, index: int):
     back = None
-    if view == "theaters":
+    if view == "all":
+        rows, index, pages, total = approved_requests(None, index, PAGE_SIZE)
+        title = "Все актуальные одобренные заявки"
+        items = [
+            button(f"#{row['id']} · {row['theater'][:24]} · {row['performance'][:22]}", row["id"], "open")
+            for row in rows
+        ]
+        back = list_button("Фильтр по театру и сеансу", "theaters")
+    elif view == "theaters":
         rows, index, pages, total = approved_theaters(index, PAGE_SIZE)
         title = "Одобренные заявки · выберите театр"
         items = [list_button(row["theater"][:58], "shows", row["id"]) for row in rows]
+        back = list_button("← Все одобренные", "all")
     elif view == "shows":
         theater = get_performance(number)
         rows, index, pages, total = approved_performances(number, index, PAGE_SIZE)
@@ -153,6 +167,24 @@ def approved_page(view: str, number: int, index: int):
     return text, page_markup(items, index, pages, lambda label, page: list_button(label, view, number, page), back)
 
 
+def events_page(view: str, number: int, index: int):
+    if view == "event_theaters":
+        rows, index, pages, total = event_theaters(index, PAGE_SIZE)
+        title = "Сеансы · выберите театр"
+        items = [list_button(row["theater"][:58], "events", row["id"]) for row in rows]
+        back = None
+    else:
+        theater = get_performance(number)
+        rows, index, pages, total = events(number, index, PAGE_SIZE)
+        title = f"{theater['theater']} · выберите сеанс" if theater else "Выберите сеанс"
+        items = [
+            list_button(f"{row['performance'][:24]} · {row['show'][:31]}", "open_event", row["id"]) for row in rows
+        ]
+        back = list_button("← Театры", "event_theaters")
+    text = page_title(title, index, pages, total) if items else f"{title}\nОткрытых сеансов пока нет."
+    return text, page_markup(items, index, pages, lambda label, page: list_button(label, view, number, page), back)
+
+
 @router.message(Command("queue"))
 async def queue(message: Message, command: CommandObject) -> None:
     try:
@@ -166,18 +198,64 @@ async def queue(message: Message, command: CommandObject) -> None:
 
 @router.message(Command("approved"))
 async def approved(message: Message) -> None:
-    text, markup = approved_page("theaters", 0, 0)
+    text, markup = approved_page("all", 0, 0)
     await message.answer(text, reply_markup=markup)
 
 
-@router.callback_query(AdminView.filter(F.view.in_({"queue", "theaters", "shows", "accepted"})))
+@router.message(Command("events"))
+async def list_events(message: Message) -> None:
+    text, markup = events_page("event_theaters", 0, 0)
+    await message.answer(text, reply_markup=markup)
+
+
+@router.callback_query(AdminView.filter(F.view.in_({"queue", "all", "theaters", "shows", "accepted", "event_theaters", "events"})))
 async def change_page(callback: CallbackQuery, callback_data: AdminView) -> None:
     view, number, page = callback_data.view, callback_data.number, callback_data.page
     if view == "queue":
         text, markup = queue_page(number, page)
+    elif view in {"event_theaters", "events"}:
+        text, markup = events_page(view, number, page)
     else:
         text, markup = approved_page(view, number, page)
     await update_card(callback, text, markup)
+
+
+@router.callback_query(AdminView.filter(F.view.in_({"open_event", "review_close"})))
+async def event_card(callback: CallbackQuery, callback_data: AdminView) -> None:
+    number = callback_data.number
+    event = get_performance(number)
+    if event is None or event["closed_at"] is not None:
+        await callback.answer("Сеанс уже закрыт или недоступен.", show_alert=True)
+        return
+    text = f"{event['theater']}\n{event['show']} · {event['performance']}\nЗаписей для архива — {event['request_count']}."
+    if callback_data.view == "review_close":
+        text += "\n\nСеанс исчезнет из афиши. Все его заявки будут перенесены в архив."
+        rows = [
+            [list_button("Подтвердить закрытие", "close_event", number)],
+            [list_button("← Вернуться к сеансу", "open_event", number)],
+        ]
+    else:
+        rows = [
+            [list_button("Закрыть сеанс", "review_close", number)],
+            [list_button("← Сеансы", "events", number)],
+        ]
+    await update_card(callback, text, InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@router.callback_query(AdminView.filter(F.view == "close_event"))
+async def confirm_close_event(callback: CallbackQuery, callback_data: AdminView) -> None:
+    try:
+        async with archive_lock:
+            total = await asyncio.to_thread(close_event, callback_data.number, callback.from_user.id)
+    except (sqlite3.Error, OSError, RuntimeError) as error:
+        logging.warning("Закрытие сеанса #%d отложено: %s", callback_data.number, error)
+        await callback.answer("Не удалось сохранить архив. Сеанс остаётся открытым.", show_alert=True)
+        return
+    if total is None:
+        await callback.answer("Сеанс уже закрыт или недоступен.", show_alert=True)
+        return
+    markup = InlineKeyboardMarkup(inline_keyboard=[[list_button("← Сеансы", "events", callback_data.number)]])
+    await update_card(callback, f"Сеанс закрыт. Заявок перенесено в архив — {total}.", markup)
 
 
 @router.message(Command("request"))
