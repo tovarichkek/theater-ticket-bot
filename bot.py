@@ -1,7 +1,11 @@
 import asyncio
 import json
 import logging
+import sqlite3
+from contextlib import suppress
+from datetime import datetime
 from pathlib import Path
+from time import time
 from uuid import uuid4
 
 from aiogram import Bot, Dispatcher, F, Router
@@ -13,8 +17,10 @@ from aiogram.types import BotCommand, BotCommandScopeChat, CallbackQuery, Messag
 from aiogram.utils.token import TokenValidationError
 
 from admin import router as admin_router
-from database import PROJECT, initialize, submit
-from ui import APPLY, CANCEL, REAPPLY, keyboard, summary
+from archive import archive_expired, archive_lock
+from database import PROJECT, initialize, submit, sync_performances
+from student import router as student_router
+from ui import APPLY, CANCEL, MY_REQUESTS, REAPPLY, keyboard, summary
 
 SKIP = "Без пожеланий"
 CONFIRM = "Подтвердить заявку"
@@ -22,11 +28,13 @@ MAX_NOTES = 400
 PUBLIC_COMMANDS = [
     BotCommand(command="start", description="Открыть главное меню"),
     BotCommand(command="help", description="Показать список команд"),
+    BotCommand(command="my", description="Посмотреть свои заявки"),
     BotCommand(command="myid", description="Показать ваш Telegram ID"),
     BotCommand(command="cancel", description="Отменить текущее действие"),
 ]
 ADMIN_COMMANDS = [
     BotCommand(command="queue", description="Показать новые заявки"),
+    BotCommand(command="approved", description="Показать одобренные заявки по сеансам"),
     BotCommand(command="request", description="Открыть заявку по номеру"),
 ]
 
@@ -56,16 +64,51 @@ def read_json(path: Path) -> dict:
     return document
 
 
+def session_details(session) -> tuple[list[str], int | None]:
+    if isinstance(session, list):
+        return session, None
+    if not isinstance(session, dict) or not isinstance(session.get("ends_at"), str):
+        raise ValueError("Укажите дату окончания сеанса.")
+    end = datetime.fromisoformat(session["ends_at"])
+    if end.utcoffset() is None:
+        raise ValueError("Укажите часовой пояс окончания сеанса.")
+    return session.get("categories"), int(end.timestamp())
+
+
 def valid_catalog(branch: object, depth: int = 3) -> bool:
     if depth == 0:
-        return isinstance(branch, list) and bool(branch) and all(
+        try:
+            categories, _ = session_details(branch)
+        except (ValueError, OverflowError, OSError):
+            return False
+        return isinstance(categories, list) and bool(categories) and all(
             isinstance(label, str) and 0 < len(label) <= 100 and label != CANCEL
-            for label in branch
+            for label in categories
         )
     return isinstance(branch, dict) and bool(branch) and all(
         0 < len(label) <= 100 and label != CANCEL and valid_catalog(children, depth - 1)
         for label, children in branch.items()
     )
+
+
+def open_performances(performances: dict) -> dict:
+    now = int(time())
+    return {
+        performance: session for performance, session in performances.items()
+        if (end := session_details(session)[1]) is None or end > now
+    }
+
+
+async def archive_loop() -> None:
+    while True:
+        try:
+            async with archive_lock:
+                count = await asyncio.to_thread(archive_expired)
+            if count:
+                logging.info("Заявок перенесено в архив: %d", count)
+        except (sqlite3.Error, OSError, RuntimeError) as error:
+            logging.warning("Архивация отложена: %s", error)
+        await asyncio.sleep(60)
 
 
 async def register_commands(bot: Bot, admin_ids: set[int]) -> None:
@@ -88,7 +131,7 @@ async def register_commands(bot: Bot, admin_ids: set[int]) -> None:
 @router.message(CommandStart())
 async def start(message: Message, state: FSMContext) -> None:
     await state.clear()
-    await message.answer("Здесь можно подать заявку на билеты.", reply_markup=keyboard(APPLY))
+    await message.answer("Здесь можно подать заявку на билеты.", reply_markup=keyboard(APPLY, MY_REQUESTS))
 
 
 @router.message(Command("myid"))
@@ -108,12 +151,12 @@ async def help_commands(message: Message, admin_ids: set[int]) -> None:
     await message.answer("\n".join(lines), link_preview_options={"is_disabled": True})
 
 
-@router.message(Command("queue", "request"))
+@router.message(Command("queue", "request", "approved"))
 async def restricted_command(message: Message) -> None:
     await message.answer("Очередь и карточки заявок доступны активистам.")
 
 
-@router.callback_query(F.data.startswith("request:"))
+@router.callback_query(F.data.startswith("request:") | F.data.startswith("adminview:"))
 async def restricted_action(callback: CallbackQuery) -> None:
     await callback.answer("Откройте карточку из своего служебного меню.", show_alert=True)
 
@@ -122,14 +165,21 @@ async def restricted_action(callback: CallbackQuery) -> None:
 @router.message(F.text == CANCEL)
 async def cancel(message: Message, state: FSMContext) -> None:
     await state.clear()
-    await message.answer("Текущее действие отменено.", reply_markup=keyboard(APPLY))
+    await message.answer("Текущее действие отменено.", reply_markup=keyboard(APPLY, MY_REQUESTS))
 
 
 @router.message(StateFilter(None), F.text == APPLY)
 async def choose_theater(message: Message, state: FSMContext, catalog: dict) -> None:
+    theaters = [
+        theater for theater, shows in catalog.items()
+        if any(open_performances(performances) for performances in shows.values())
+    ]
+    if not theaters:
+        await message.answer("Сейчас в афише нет предстоящих сеансов.", reply_markup=keyboard(APPLY, MY_REQUESTS))
+        return
     await state.set_data({"submission_id": uuid4().hex})
     await state.set_state(Application.theater)
-    await message.answer("Выберите театр.", reply_markup=keyboard(*catalog, CANCEL))
+    await message.answer("Выберите театр.", reply_markup=keyboard(*theaters, CANCEL))
 
 
 @router.callback_query(F.data == REAPPLY, F.message.chat.type == "private")
@@ -145,9 +195,13 @@ async def choose_show(message: Message, state: FSMContext, catalog: dict) -> Non
     if theater not in catalog:
         await message.answer("Выберите театр кнопкой под полем ввода.")
         return
+    available = [show for show, performances in catalog[theater].items() if open_performances(performances)]
+    if not available:
+        await message.answer("У этого театра сейчас нет предстоящих сеансов. Выберите другой театр.")
+        return
     await state.update_data(theater=theater)
     await state.set_state(Application.show)
-    await message.answer("Выберите спектакль.", reply_markup=keyboard(*catalog[theater], CANCEL))
+    await message.answer("Выберите спектакль.", reply_markup=keyboard(*available, CANCEL))
 
 
 @router.message(Application.show)
@@ -157,31 +211,36 @@ async def choose_performance(message: Message, state: FSMContext, catalog: dict)
     if show not in shows:
         await message.answer("Выберите спектакль кнопкой.")
         return
+    performances = open_performances(shows[show])
+    if not performances:
+        await message.answer("Сеансы этого спектакля уже завершились. Выберите другой спектакль.")
+        return
     await state.update_data(show=show)
     await state.set_state(Application.performance)
-    await message.answer("Выберите сеанс.", reply_markup=keyboard(*shows[show], CANCEL))
+    await message.answer("Выберите сеанс.", reply_markup=keyboard(*performances, CANCEL))
 
 
 @router.message(Application.performance)
 async def choose_category(message: Message, state: FSMContext, catalog: dict) -> None:
     draft = await state.get_data()
-    performances = catalog[draft["theater"]][draft["show"]]
+    performances = open_performances(catalog[draft["theater"]][draft["show"]])
     performance = message.text
     if performance not in performances:
         await message.answer("Выберите сеанс кнопкой.")
         return
-    await state.update_data(performance=performance)
+    categories, end = session_details(performances[performance])
+    await state.update_data(performance=performance, ends_at=end)
     await state.set_state(Application.category)
     await message.answer(
         "Выберите категорию мест. Наличие билетов уточняется при обработке заявки.",
-        reply_markup=keyboard(*performances[performance], CANCEL),
+        reply_markup=keyboard(*categories, CANCEL),
     )
 
 
 @router.message(Application.category)
 async def choose_quantity(message: Message, state: FSMContext, catalog: dict) -> None:
     draft = await state.get_data()
-    categories = catalog[draft["theater"]][draft["show"]][draft["performance"]]
+    categories, _ = session_details(catalog[draft["theater"]][draft["show"]][draft["performance"]])
     if message.text not in categories:
         await message.answer("Выберите категорию кнопкой.")
         return
@@ -224,9 +283,16 @@ async def confirm_details(message: Message, state: FSMContext) -> None:
 
 @router.message(Application.confirmation, F.text == CONFIRM)
 async def save_application(message: Message, state: FSMContext) -> None:
-    number = submit(message.chat.id, await state.get_data())
+    draft = await state.get_data()
+    if draft["ends_at"] is not None and draft["ends_at"] <= int(time()):
+        await state.clear()
+        await message.answer("Этот сеанс уже завершился. Выберите другой.", reply_markup=keyboard(APPLY, MY_REQUESTS))
+        return
+    if message.from_user:
+        draft.update(display_name=message.from_user.full_name, username=message.from_user.username)
+    number = submit(message.chat.id, draft)
     await message.answer(
-        f"Заявка #{number} получена и ждёт обработки.", reply_markup=keyboard(APPLY)
+        f"Заявка #{number} получена и ждёт обработки.", reply_markup=keyboard(APPLY, MY_REQUESTS)
     )
     await state.clear()
 
@@ -238,7 +304,7 @@ async def remind_to_confirm(message: Message) -> None:
 
 @router.message()
 async def unknown(message: Message) -> None:
-    await message.answer("Чтобы открыть меню, отправьте /start.", reply_markup=keyboard(APPLY))
+    await message.answer("Чтобы открыть меню, отправьте /start.", reply_markup=keyboard(APPLY, MY_REQUESTS))
 
 
 async def main() -> None:
@@ -262,11 +328,24 @@ async def main() -> None:
         raise SystemExit(str(error)) from None
 
     initialize()
+    sync_performances([
+        (theater, show, performance, session_details(session)[1])
+        for theater, shows in catalog.items()
+        for show, performances in shows.items()
+        for performance, session in performances.items()
+    ])
     dispatcher = Dispatcher(catalog=catalog, admin_ids=set(admins))
     dispatcher.startup.register(register_commands)
     dispatcher.include_router(admin_router)
+    dispatcher.include_router(student_router)
     dispatcher.include_router(router)
-    await dispatcher.start_polling(bot, handle_as_tasks=False)
+    archive_task = asyncio.create_task(archive_loop())
+    try:
+        await dispatcher.start_polling(bot, handle_as_tasks=False)
+    finally:
+        archive_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await archive_task
 
 
 if __name__ == "__main__":

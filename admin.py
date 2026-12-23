@@ -1,4 +1,5 @@
 import logging
+from time import time
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import (
@@ -15,19 +16,20 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
 from pydantic import Field
 
-from database import begin_delivery, finish_delivery, get_request, new_requests, save_decision
-from ui import APPLY, CANCEL, REAPPLY, keyboard, summary
+from archive import archive_lock
+from database import (
+    approved_performances, approved_requests, approved_theaters, begin_delivery, finish_delivery,
+    get_performance, get_request, new_requests, save_decision,
+)
+from ui import (
+    APPLY, CANCEL, MY_REQUESTS, PAGE_SIZE, REAPPLY, STATUS_LABELS, keyboard, page_markup,
+    page_title, result_text, summary, update_card,
+)
 
 CONFIRM_DECISION = "Подтвердить решение"
 MAX_COMMENT = 700
 NO_LINK_PREVIEW = LinkPreviewOptions(is_disabled=True)
 ACTION_LABELS = {"accepted": "Принять", "rejected": "Отклонить"}
-STATUS_LABELS = {
-    "new": "ждёт обработки",
-    "accepted": "принята",
-    "rejected": "отклонена",
-    "removed": "закрыта",
-}
 DELIVERY_LABELS = {
     "pending": "ждёт отправки",
     "sending": "нужно проверить, дошло ли сообщение",
@@ -56,8 +58,20 @@ class RequestAction(CallbackData, prefix="request"):
     action: str
 
 
+class AdminView(CallbackData, prefix="adminview"):
+    view: str
+    number: int = Field(default=0, ge=0, lt=2**63)
+    page: int = Field(default=0, ge=0, lt=2**31)
+
+
 def button(text: str, number: int, action: str) -> InlineKeyboardButton:
     return InlineKeyboardButton(text=text, callback_data=RequestAction(number=number, action=action).pack())
+
+
+def list_button(text: str, view: str, number: int = 0, page: int = 0) -> InlineKeyboardButton:
+    return InlineKeyboardButton(
+        text=text, callback_data=AdminView(view=view, number=number, page=page).pack(),
+    )
 
 
 def read_number(raw: str, allow_zero: bool = False) -> int:
@@ -68,13 +82,11 @@ def read_number(raw: str, allow_zero: bool = False) -> int:
     return number
 
 
-def result_text(request) -> str:
-    if request["status"] == "rejected":
-        return f"Вашу заявку отклонили по следующей причине: {request['comment']}"
-    text = f"Заявка #{request['id']} {STATUS_LABELS[request['status']]}.\n\n{request['comment']}"
-    if request["link"]:
-        return f"{text}\n\n{request['link']}"
-    return text
+def can_contact(request) -> bool:
+    return (
+        request is not None and request["status"] == "accepted"
+        and (request["ends_at"] is None or request["ends_at"] > int(time()))
+    )
 
 
 async def show_request(message: Message, number: int) -> None:
@@ -87,13 +99,58 @@ async def show_request(message: Message, number: int) -> None:
     buttons = []
     if status == "new":
         buttons = [[button(label, number, action)] for action, label in ACTION_LABELS.items()]
-    else:
+    elif request["comment"] is not None:
         delivery_status = request["delivery_status"]
         text += f"\n\nСообщение для студента\n{result_text(request)}"
         text += f"\n\nУведомление — {DELIVERY_LABELS[delivery_status]}."
         if delivery_status in {"pending", "failed"}:
-            buttons = [[button("Отправить уведомление", number, "notify")]]
+            buttons.append([button("Отправить уведомление", number, "notify")])
+        if can_contact(request):
+            student = request["display_name"] or "Telegram-пользователь"
+            username = f" · @{request['username']}" if request["username"] else ""
+            text += f"\n\nСтудент — {student}{username}\nTelegram ID — {request['chat_id']}"
+            buttons.append([button("Написать студенту", number, "contact")])
     await message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None)
+
+
+def queue_page(after: int, index: int):
+    rows, index, pages, total = new_requests(after, index, PAGE_SIZE)
+    if not rows:
+        return "В очереди больше нет заявок.", None
+    items = [button(f"#{row['id']} · {row['show'][:43]} · {row['quantity']} бил.", row["id"], "open") for row in rows]
+    return page_title("Новые заявки", index, pages, total), page_markup(
+        items, index, pages, lambda label, page: list_button(label, "queue", after, page),
+    )
+
+
+def approved_page(view: str, number: int, index: int):
+    back = None
+    if view == "theaters":
+        rows, index, pages, total = approved_theaters(index, PAGE_SIZE)
+        title = "Одобренные заявки · выберите театр"
+        items = [list_button(row["theater"][:58], "shows", row["id"]) for row in rows]
+    elif view == "shows":
+        theater = get_performance(number)
+        rows, index, pages, total = approved_performances(number, index, PAGE_SIZE)
+        title = f"{theater['theater']} · выберите показ" if theater else "Выберите показ"
+        items = [
+            list_button(f"{row['performance'][:24]} · {row['show'][:31]}", "accepted", row["id"]) for row in rows
+        ]
+        back = list_button("← Театры", "theaters")
+    else:
+        performance = get_performance(number)
+        rows, index, pages, total = approved_requests(number, index, PAGE_SIZE)
+        title = (
+            f"{performance['theater']}\n{performance['show']} · {performance['performance']}"
+            if performance else "Одобренные заявки"
+        )
+        items = [
+            button(f"#{row['id']} · {(row['display_name'] or 'Студент')[:35]} · {row['quantity']} бил.", row["id"], "open")
+            for row in rows
+        ]
+        back = list_button("← Показы", "shows", number)
+    text = page_title(title, index, pages, total) if items else f"{title}\nАктуальных заявок пока нет."
+    return text, page_markup(items, index, pages, lambda label, page: list_button(label, view, number, page), back)
 
 
 @router.message(Command("queue"))
@@ -103,17 +160,24 @@ async def queue(message: Message, command: CommandObject) -> None:
     except ValueError:
         await message.answer("Введите /queue или /queue с номером последней заявки.")
         return
-    page_size = 4
-    rows = new_requests(after, page_size + 1)
-    if not rows:
-        await message.answer("В очереди больше нет заявок.")
-        return
-    page = rows[:page_size]
-    items = [f"Заявка #{row['id']}\n{summary(row)}" for row in page]
-    buttons = [[button(f"Открыть заявку #{row['id']}", row["id"], "open")] for row in page]
-    if len(rows) > page_size:
-        items.append(f"Следующие заявки — /queue {page[-1]['id']}")
-    await message.answer("\n\n".join(items), reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    text, markup = queue_page(after, 0)
+    await message.answer(text, reply_markup=markup)
+
+
+@router.message(Command("approved"))
+async def approved(message: Message) -> None:
+    text, markup = approved_page("theaters", 0, 0)
+    await message.answer(text, reply_markup=markup)
+
+
+@router.callback_query(AdminView.filter(F.view.in_({"queue", "theaters", "shows", "accepted"})))
+async def change_page(callback: CallbackQuery, callback_data: AdminView) -> None:
+    view, number, page = callback_data.view, callback_data.number, callback_data.page
+    if view == "queue":
+        text, markup = queue_page(number, page)
+    else:
+        text, markup = approved_page(view, number, page)
+    await update_card(callback, text, markup)
 
 
 @router.message(Command("request"))
@@ -153,7 +217,24 @@ async def start_review(callback: CallbackQuery, callback_data: RequestAction, st
     await callback.message.answer(prompt, reply_markup=keyboard(CANCEL))
 
 
+@router.callback_query(RequestAction.filter(F.action == "contact"))
+async def start_contact(callback: CallbackQuery, callback_data: RequestAction, state: FSMContext) -> None:
+    number = callback_data.number
+    if not can_contact(get_request(number)):
+        await callback.answer("Связь доступна по актуальной одобренной заявке.", show_alert=True)
+        return
+    await callback.answer()
+    if isinstance(callback.message, Message):
+        await state.set_data({"number": number, "action": "contact"})
+        await state.set_state(Review.comment)
+        await callback.message.answer(f"Напишите сообщение студенту по заявке #{number}.", reply_markup=keyboard(CANCEL))
+
+
 review_text = F.text & ~F.text.startswith("/") & (F.text != CANCEL)
+
+
+def contact_message(number: int, comment: str) -> str:
+    return f"Сообщение по заявке #{number}\n\n{comment}"
 
 
 @router.message(Review.comment, review_text)
@@ -164,7 +245,10 @@ async def record_comment(message: Message, state: FSMContext) -> None:
         return
     draft = await state.update_data(comment=comment)
     await state.set_state(Review.confirm)
-    preview = result_text({"id": draft["number"], "status": draft["action"], "link": None, **draft})
+    if draft["action"] == "contact":
+        preview = contact_message(draft["number"], comment)
+    else:
+        preview = result_text({"id": draft["number"], "status": draft["action"], "link": None, **draft})
     await message.answer(
         f"Проверьте сообщение перед отправкой\n\n{preview}",
         reply_markup=keyboard(CONFIRM_DECISION, CANCEL),
@@ -200,16 +284,33 @@ async def send_result(bot: Bot, number: int) -> str:
 async def confirm_review(message: Message, state: FSMContext, bot: Bot) -> None:
     draft = await state.get_data()
     number = draft["number"]
-    saved = save_decision(number, message.from_user.id, draft["action"], draft["comment"])
-    await state.clear()
-    if not saved:
-        await message.answer("Заявка уже обработана.", reply_markup=keyboard(APPLY))
+    if draft["action"] == "contact":
+        await state.clear()
+        async with archive_lock:
+            request = get_request(number)
+            if not can_contact(request):
+                response = "Связь доступна по актуальной одобренной заявке."
+            else:
+                try:
+                    await bot.send_message(
+                        request["chat_id"], contact_message(number, draft["comment"]), link_preview_options=NO_LINK_PREVIEW,
+                    )
+                    response = "Студенту отправлено сообщение."
+                except (TelegramBadRequest, TelegramForbiddenError, TelegramNotFound, TelegramRetryAfter):
+                    response = "Telegram отклонил отправку сообщения."
+                except TelegramAPIError:
+                    response = "Доставка не подтверждена. Проверьте, получил ли студент сообщение."
+        await message.answer(response, reply_markup=keyboard(APPLY, MY_REQUESTS))
         return
-    delivery = await send_result(bot, number)
-    await message.answer(
-        f"Решение по заявке #{number} сохранено. {delivery}\nКарточка — /request {number}",
-        reply_markup=keyboard(APPLY),
-    )
+    async with archive_lock:
+        saved = save_decision(number, message.from_user.id, draft["action"], draft["comment"])
+        await state.clear()
+        if saved:
+            delivery = await send_result(bot, number)
+            response = f"Решение по заявке #{number} сохранено. {delivery}\nКарточка — /request {number}"
+        else:
+            response = "Заявка уже обработана или отозвана."
+    await message.answer(response, reply_markup=keyboard(APPLY, MY_REQUESTS))
 
 
 @router.message(Review.confirm, review_text)
@@ -222,5 +323,6 @@ async def retry_delivery(callback: CallbackQuery, callback_data: RequestAction, 
     await callback.answer()
     if isinstance(callback.message, Message):
         number = callback_data.number
-        delivery = await send_result(bot, number)
+        async with archive_lock:
+            delivery = await send_result(bot, number)
         await callback.message.answer(f"Заявка #{number}. {delivery}\nКарточка — /request {number}")
