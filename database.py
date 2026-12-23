@@ -152,13 +152,29 @@ def new_requests(after: int, index: int, limit: int, path: Path = DATABASE):
         """, (after,), index, limit, path)
 
 
-def student_requests(chat_id: int, index: int, limit: int, path: Path = DATABASE):
+def student_requests(
+    chat_id: int, index: int, limit: int, path: Path = DATABASE, *, approved_only: bool = False
+):
     return _page("""
-        SELECT id, theater, show, performance, quantity, status
-        FROM requests
+        SELECT requests.id, requests.theater, requests.show, requests.performance, quantity, status
+        FROM requests JOIN performances USING (theater, show, performance)
         WHERE chat_id = ? AND status != 'cancelled'
-        ORDER BY id DESC
-    """, (chat_id,), index, limit, path)
+        AND (
+            NOT ? OR (
+                status = 'accepted' AND performances.closed_at IS NULL
+                AND (performances.ends_at IS NULL OR performances.ends_at > ?)
+            )
+        )
+        ORDER BY requests.id DESC
+    """, (chat_id, approved_only, int(time())), index, limit, path)
+
+
+def is_current_approval(request: sqlite3.Row | None) -> bool:
+    return (
+        request is not None and request["status"] == "accepted"
+        and request["closed_at"] is None
+        and (request["ends_at"] is None or request["ends_at"] > int(time()))
+    )
 
 
 def closed_performances(path: Path = DATABASE) -> set[tuple[str, str, str]]:

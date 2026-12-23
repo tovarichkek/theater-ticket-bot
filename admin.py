@@ -1,7 +1,6 @@
 import asyncio
 import logging
 import sqlite3
-from time import time
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import (
@@ -21,8 +20,9 @@ from pydantic import Field
 from archive import archive_lock, close_event
 from database import (
     approved_performances, approved_requests, approved_theaters, begin_delivery, finish_delivery,
-    event_theaters, events, get_performance, get_request, new_requests, save_decision,
+    event_theaters, events, get_performance, get_request, is_current_approval, new_requests, save_decision,
 )
+from student import approval_shortcut
 from ui import (
     APPLY, CANCEL, MY_REQUESTS, PAGE_SIZE, REAPPLY, STATUS_LABELS, keyboard, page_markup,
     page_title, result_text, summary, update_card,
@@ -84,14 +84,6 @@ def read_number(raw: str, allow_zero: bool = False) -> int:
     return number
 
 
-def can_contact(request) -> bool:
-    return (
-        request is not None and request["status"] == "accepted"
-        and request["closed_at"] is None
-        and (request["ends_at"] is None or request["ends_at"] > int(time()))
-    )
-
-
 async def show_request(message: Message, number: int) -> None:
     request = get_request(number)
     if request is None:
@@ -110,7 +102,7 @@ async def show_request(message: Message, number: int) -> None:
         text += f"\n\nУведомление — {DELIVERY_LABELS[delivery_status]}."
         if delivery_status in {"pending", "failed"}:
             buttons.append([button("Отправить уведомление", number, "notify")])
-        if can_contact(request):
+        if is_current_approval(request):
             student = request["display_name"] or "Telegram-пользователь"
             username = f" · @{request['username']}" if request["username"] else ""
             text += f"\n\nСтудент — {student}{username}\nTelegram ID — {request['chat_id']}"
@@ -298,7 +290,7 @@ async def start_review(callback: CallbackQuery, callback_data: RequestAction, st
 @router.callback_query(RequestAction.filter(F.action == "contact"))
 async def start_contact(callback: CallbackQuery, callback_data: RequestAction, state: FSMContext) -> None:
     number = callback_data.number
-    if not can_contact(get_request(number)):
+    if not is_current_approval(get_request(number)):
         await callback.answer("Связь доступна по актуальной одобренной заявке.", show_alert=True)
         return
     await callback.answer()
@@ -339,7 +331,9 @@ async def send_result(bot: Bot, number: int) -> str:
     if request is None or not begin_delivery(number):
         return "Повторная отправка остановлена. Проверьте состояние в карточке заявки."
     markup = None
-    if request["status"] in {"rejected", "removed"}:
+    if request["status"] == "accepted":
+        markup = approval_shortcut()
+    elif request["status"] in {"rejected", "removed"}:
         markup = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="Подать новую заявку", callback_data=REAPPLY)]
         ])
@@ -366,7 +360,7 @@ async def confirm_review(message: Message, state: FSMContext, bot: Bot) -> None:
         await state.clear()
         async with archive_lock:
             request = get_request(number)
-            if not can_contact(request):
+            if not is_current_approval(request):
                 response = "Связь доступна по актуальной одобренной заявке."
             else:
                 try:

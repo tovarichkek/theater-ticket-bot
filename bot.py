@@ -30,6 +30,7 @@ PUBLIC_COMMANDS = [
     BotCommand(command="start", description="Открыть главное меню"),
     BotCommand(command="help", description="Показать список команд"),
     BotCommand(command="my", description="Посмотреть свои заявки"),
+    BotCommand(command="myapproved", description="Посмотреть свои одобренные заявки"),
     BotCommand(command="myid", description="Показать ваш Telegram ID"),
     BotCommand(command="cancel", description="Отменить текущее действие"),
 ]

@@ -4,8 +4,8 @@ from aiogram.filters.callback_data import CallbackData
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from pydantic import Field
 
-from database import cancel_request, get_request, student_requests
-from ui import MY_REQUESTS, PAGE_SIZE, STATUS_LABELS, page_markup, page_title, result_text, summary, update_card
+from database import cancel_request, get_request, is_current_approval, student_requests
+from ui import MY_REQUESTS, PAGE_SIZE, STATUS_LABELS, page_markup, page_title, summary, update_card
 
 router = Router()
 router.message.filter(F.chat.type == "private")
@@ -24,17 +24,30 @@ def button(label: str, view: str, number: int = 0, page: int = 0) -> InlineKeybo
     )
 
 
-def application_list(chat_id: int, index: int):
-    rows, index, pages, total = student_requests(chat_id, index, PAGE_SIZE)
-    if not rows:
-        return "У вас пока нет заявок в списке.", None
+def approval_shortcut() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[button("Мои одобренные заявки", "approved_notice")]])
+
+
+def application_list(chat_id: int, index: int, view: str = "list"):
+    approved_only = view == "approved"
+    rows, index, pages, total = student_requests(chat_id, index, PAGE_SIZE, approved_only=approved_only)
+    if approved_only:
+        title = "Мои актуальные одобренные заявки"
+        empty = "У вас пока нет актуальных одобренных заявок."
+        navigation = button("← Все мои заявки", "list")
+        open_view = "approved_open"
+    else:
+        title = "Мои заявки"
+        empty = "У вас пока нет заявок в списке."
+        navigation = button("Мои одобренные заявки", "approved")
+        open_view = "open"
     items = [
-        button(f"#{row['id']} · {STATUS_LABELS[row['status']]} · {row['show'][:36]}", "open", row["id"])
+        button(f"#{row['id']} · {STATUS_LABELS[row['status']]} · {row['show'][:36]}", open_view, row["id"], index)
         for row in rows
     ]
     return (
-        page_title("Мои заявки", index, pages, total),
-        page_markup(items, index, pages, lambda label, page: button(label, "list", page=page)),
+        page_title(title, index, pages, total) if items else empty,
+        page_markup(items, index, pages, lambda label, page: button(label, view, page=page), navigation),
     )
 
 
@@ -45,9 +58,23 @@ async def list_requests(message: Message) -> None:
     await message.answer(text, reply_markup=markup)
 
 
-@router.callback_query(StudentView.filter(F.view == "list"))
+@router.message(Command("myapproved"))
+async def list_approved(message: Message) -> None:
+    text, markup = application_list(message.chat.id, 0, "approved")
+    await message.answer(text, reply_markup=markup)
+
+
+@router.callback_query(StudentView.filter(F.view == "approved_notice"))
+async def open_approval_shortcut(callback: CallbackQuery) -> None:
+    await callback.answer()
+    if isinstance(callback.message, Message):
+        text, markup = application_list(callback.from_user.id, 0, "approved")
+        await callback.message.answer(text, reply_markup=markup)
+
+
+@router.callback_query(StudentView.filter(F.view.in_({"list", "approved"})))
 async def turn_page(callback: CallbackQuery, callback_data: StudentView) -> None:
-    text, markup = application_list(callback.from_user.id, callback_data.page)
+    text, markup = application_list(callback.from_user.id, callback_data.page, callback_data.view)
     await update_card(callback, text, markup)
 
 
@@ -58,11 +85,15 @@ def owned_request(number: int, user_id: int):
     return None
 
 
-@router.callback_query(StudentView.filter(F.view == "open"))
+@router.callback_query(StudentView.filter(F.view.in_({"open", "approved_open"})))
 async def open_request(callback: CallbackQuery, callback_data: StudentView) -> None:
     request = owned_request(callback_data.number, callback.from_user.id)
-    rows = [[button("← Мои заявки", "list")]]
-    if request is None:
+    approved_only = callback_data.view == "approved_open"
+    if approved_only:
+        rows = [[button("← Мои одобренные заявки", "approved", page=callback_data.page)]]
+    else:
+        rows = [[button("← Мои заявки", "list", page=callback_data.page)]]
+    if request is None or (approved_only and not is_current_approval(request)):
         text = "Заявка недоступна."
     else:
         status = request["status"]
@@ -70,7 +101,9 @@ async def open_request(callback: CallbackQuery, callback_data: StudentView) -> N
         if status == "new":
             rows.insert(0, [button("Отозвать заявку", "cancel", request["id"])])
         elif request["comment"]:
-            text += f"\n\n{result_text(request)}"
+            text += f"\n\nСообщение активиста\n{request['comment']}"
+            if request["link"]:
+                text += f"\n{request['link']}"
     await update_card(callback, text, InlineKeyboardMarkup(inline_keyboard=rows))
 
 
