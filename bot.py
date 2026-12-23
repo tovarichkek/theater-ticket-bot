@@ -25,6 +25,7 @@ from database import (
 )
 from event_creation import CREATE_EVENT
 from student import router as student_router
+from support import student_router as link_support_router
 from ui import APPLY, CANCEL, MY_REQUESTS, REAPPLY, keyboard, summary
 
 SKIP = "Без пожеланий"
@@ -36,6 +37,7 @@ PUBLIC_COMMANDS = [
     BotCommand(command="help", description="Показать список команд"),
     BotCommand(command="my", description="Посмотреть свои заявки"),
     BotCommand(command="myapproved", description="Посмотреть свои одобренные заявки"),
+    BotCommand(command="link", description="Сообщить о проблеме со ссылкой"),
     BotCommand(command="myid", description="Показать ваш Telegram ID"),
     BotCommand(command="cancel", description="Отменить текущее действие"),
 ]
@@ -45,6 +47,8 @@ ADMIN_COMMANDS = [
     BotCommand(command="events", description="Посмотреть и закрыть сеанс"),
     BotCommand(command="newevent", description="Создать сеанс и указать запас билетов"),
     BotCommand(command="request", description="Открыть заявку по номеру"),
+    BotCommand(command="support", description="Посмотреть обращения по ссылкам"),
+    BotCommand(command="report", description="Получить сводку для администрации"),
 ]
 
 router = Router()
@@ -188,12 +192,15 @@ async def help_commands(message: Message, admin_ids: set[int]) -> None:
     await message.answer("\n".join(lines), link_preview_options={"is_disabled": True})
 
 
-@router.message(Command("queue", "request", "approved", "events", "newevent"))
+@router.message(Command("queue", "request", "approved", "events", "newevent", "support", "report"))
 async def restricted_command(message: Message) -> None:
     await message.answer("Очередь и карточки заявок доступны активистам.")
 
 
-@router.callback_query(F.data.startswith("request:") | F.data.startswith("adminview:") | (F.data == CREATE_EVENT))
+@router.callback_query(
+    F.data.startswith("request:") | F.data.startswith("adminview:") | F.data.startswith("report:")
+    | F.data.startswith("support:") | (F.data == CREATE_EVENT)
+)
 async def restricted_action(callback: CallbackQuery) -> None:
     await callback.answer("Откройте карточку из своего служебного меню.", show_alert=True)
 
@@ -450,6 +457,7 @@ async def main() -> None:
     dispatcher = Dispatcher(catalog=catalog, admin_ids=set(admins), demo_catalog=demo_catalog)
     dispatcher.startup.register(register_commands)
     dispatcher.include_router(admin_router)
+    dispatcher.include_router(link_support_router)
     dispatcher.include_router(student_router)
     dispatcher.include_router(router)
     archive_task = asyncio.create_task(archive_loop())

@@ -1,5 +1,6 @@
 import csv
 from collections import Counter
+from datetime import datetime
 from io import StringIO
 
 from catalog import category_name
@@ -41,3 +42,41 @@ def approved_csv(rows) -> bytes:
             row["quantity"],
         ])
     return data.getvalue().encode("utf-8-sig")
+
+
+def session_totals(rows) -> dict[tuple[str, str, str], Counter]:
+    events = {}
+    for row in rows:
+        key = row["theater"], row["show"], row["performance"]
+        events.setdefault(key, Counter())[category_name(row["category"])] += row["tickets"]
+    return events
+
+
+def report_counts(events) -> tuple[int, int]:
+    return len(events), sum(sum(categories.values()) for categories in events.values())
+
+
+def report_timestamp() -> str:
+    return datetime.now().astimezone().strftime("%d.%m.%Y %H:%M %z")
+
+
+def report_messages(events) -> list[str]:
+    if not events:
+        return ["Актуальных одобренных заявок пока нет."]
+    count, tickets = report_counts(events)
+    lines = [
+        "Сводка по одобренным заявкам", f"Сеансов — {count} · Билетов — {tickets}",
+        f"Сформировано {report_timestamp()}",
+    ]
+    for (theater, show, performance), categories in events.items():
+        lines.extend(("", f"{theater} · {show} · {performance}"))
+        lines.extend(f"{category} — {quantity}" for category, quantity in sorted(categories.items()))
+    messages = []
+    text = ""
+    for line in lines:
+        if text and len(text) + len(line) >= 2800:
+            messages.append(text.rstrip())
+            text = "Сводка по одобренным заявкам · продолжение\n"
+        text += f"{line}\n"
+    messages.append(text.rstrip())
+    return messages

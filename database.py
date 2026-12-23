@@ -9,7 +9,7 @@ PROJECT = Path(__file__).resolve().parent
 DATABASE = PROJECT / "data" / "requests.sqlite3"
 ARCHIVE = DATABASE.with_name("archive.sqlite3")
 MAX_TICKETS = 10
-RESERVATION_MINUTES = 30
+RESERVATION_MINUTES = 15
 
 
 class PerformanceUnavailable(ValueError):
@@ -133,6 +133,22 @@ def initialize(path: Path = DATABASE) -> None:
         payment_columns = {column[1] for column in connection.execute("PRAGMA table_info(payments)")}
         if "mode" not in payment_columns:
             connection.execute("ALTER TABLE payments ADD COLUMN mode TEXT NOT NULL DEFAULT 'demo'")
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS link_cases (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                request_id INTEGER NOT NULL REFERENCES requests (id),
+                description TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                admin_id INTEGER,
+                answer TEXT,
+                replacement_link TEXT,
+                answered_at TEXT
+            )
+        """)
+        connection.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS one_open_link_case
+            ON link_cases (request_id) WHERE answered_at IS NULL
+        """)
 
 
 def _remaining(connection, seance: tuple, key: str, now: int) -> int | None:
@@ -412,6 +428,17 @@ def approved_event_export(performance_id: int, path: Path = DATABASE) -> list[sq
             SELECT id, theater, show, performance, category, quantity FROM ({APPROVED_REQUESTS})
             ORDER BY id
         """, (performance_id, performance_id, int(time()))).fetchall()
+
+
+def approved_session_summary(path: Path = DATABASE) -> list[sqlite3.Row]:
+    with closing(sqlite3.connect(path)) as connection:
+        connection.row_factory = sqlite3.Row
+        return connection.execute(f"""
+            SELECT theater, show, performance, category, SUM(quantity) AS tickets
+            FROM ({APPROVED_REQUESTS})
+            GROUP BY theater, show, performance, category
+            ORDER BY theater, show, performance, category
+        """, (None, None, int(time()))).fetchall()
 
 
 def get_performance(number: int, path: Path = DATABASE) -> sqlite3.Row | None:

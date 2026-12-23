@@ -2,7 +2,6 @@ import asyncio
 import logging
 import sqlite3
 from time import time
-from urllib.parse import urlsplit
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import (
@@ -30,10 +29,12 @@ from database import (
 )
 from event_creation import CREATE_EVENT, router as event_creation_router
 from report import approved_csv, category_summary
+from report_handlers import router as report_router
 from student import approval_shortcut, demo_payment_markup
+from support import admin_router as support_router
 from ui import (
     APPLY, CANCEL, MY_REQUESTS, PAGE_SIZE, REAPPLY, STATUS_LABELS, keyboard, page_markup,
-    page_title, result_text, summary, update_card,
+    page_title, result_text, summary, update_card, valid_http_link,
 )
 
 CONFIRM_DECISION = "Подтвердить решение"
@@ -61,6 +62,8 @@ router = Router()
 router.message.filter(F.chat.type == "private", IsAdmin())
 router.callback_query.filter(F.message.chat.type == "private", IsAdmin())
 router.include_router(event_creation_router)
+router.include_router(report_router)
+router.include_router(support_router)
 
 
 class Review(StatesGroup):
@@ -356,14 +359,7 @@ review_text = F.text & ~F.text.startswith("/") & (F.text != CANCEL)
 async def record_payment_link(message: Message, state: FSMContext) -> None:
     text = message.text.strip()
     link = DEFAULT_PAYMENT_LINK if text == DEMO_LINK_BUTTON else text
-    try:
-        parsed = urlsplit(link)
-        if (
-            len(link) > 500 or parsed.scheme not in {"https", "http"} or not parsed.hostname
-            or any(character.isspace() for character in link)
-        ):
-            raise ValueError
-    except ValueError:
+    if not valid_http_link(link):
         await message.answer("Пришлите одну тестовую ссылку, начинающуюся с https://, или нажмите «Демо-ссылка».")
         return
     await state.update_data(payment_link=link)

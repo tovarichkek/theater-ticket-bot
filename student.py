@@ -7,6 +7,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from pydantic import Field
 
 from database import cancel_request, confirm_demo_payment, get_request, is_current_approval, student_requests
+from support_store import can_replace_link, latest_case
 from ui import MY_REQUESTS, PAGE_SIZE, REAPPLY, STATUS_LABELS, page_markup, page_title, result_text, summary, update_card
 
 router = Router()
@@ -35,7 +36,10 @@ def demo_payment_button(number: int) -> InlineKeyboardButton:
 
 
 def demo_payment_markup(number: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[[demo_payment_button(number)]])
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [demo_payment_button(number)],
+        [button("Проблема со ссылкой", "link_issue", number)],
+    ])
 
 
 def application_list(chat_id: int, index: int, view: str = "list"):
@@ -120,6 +124,14 @@ async def open_request(callback: CallbackQuery, callback_data: StudentView) -> N
             text += f"\n\nСообщение активиста\n{request['comment']}"
             if request["link"]:
                 text += f"\n{request['link']}"
+        if can_replace_link(request):
+            rows.insert(-1, [button("Проблема со ссылкой", "link_issue", request["id"])])
+        case = latest_case(request["id"])
+        if case:
+            text += (
+                f"\n\nОтвет по обращению #{case['id']}\n{case['answer']}"
+                if case["answer"] else f"\n\nОбращение #{case['id']} по ссылке ждёт ответа."
+            )
     await update_card(callback, text, InlineKeyboardMarkup(inline_keyboard=rows))
 
 

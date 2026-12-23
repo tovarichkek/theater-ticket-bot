@@ -1,3 +1,5 @@
+from urllib.parse import urlsplit
+
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, Message, ReplyKeyboardMarkup
 
@@ -15,6 +17,17 @@ STATUS_LABELS = {
     "removed": "закрыта",
     "cancelled": "отозвана",
 }
+
+
+def valid_http_link(link: str) -> bool:
+    try:
+        parsed = urlsplit(link)
+        return (
+            len(link) <= 500 and parsed.scheme in {"https", "http"} and bool(parsed.hostname)
+            and not any(character.isspace() for character in link)
+        )
+    except ValueError:
+        return False
 
 
 def keyboard(*labels: str) -> ReplyKeyboardMarkup:
