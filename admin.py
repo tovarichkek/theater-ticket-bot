@@ -14,14 +14,16 @@ from aiogram.filters import BaseFilter, Command, CommandObject
 from aiogram.filters.callback_data import CallbackData
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
+from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
 from pydantic import Field
 
 from archive import archive_lock, close_event
 from database import (
-    approved_performances, approved_requests, approved_theaters, begin_delivery, finish_delivery,
+    approved_category_totals, approved_event_export, approved_performances, approved_requests,
+    approved_theaters, begin_delivery, finish_delivery,
     event_theaters, events, get_performance, get_request, is_current_approval, new_requests, save_decision,
 )
+from report import approved_csv, category_name, category_summary
 from student import approval_shortcut
 from ui import (
     APPLY, CANCEL, MY_REQUESTS, PAGE_SIZE, REAPPLY, STATUS_LABELS, keyboard, page_markup,
@@ -122,6 +124,7 @@ def queue_page(after: int, index: int):
 
 def approved_page(view: str, number: int, index: int):
     back = None
+    by_event = view in {"accepted", "event_report"}
     if view == "all":
         rows, index, pages, total = approved_requests(None, index, PAGE_SIZE)
         title = "Все актуальные одобренные заявки"
@@ -147,16 +150,23 @@ def approved_page(view: str, number: int, index: int):
         performance = get_performance(number)
         rows, index, pages, total = approved_requests(number, index, PAGE_SIZE)
         title = (
-            f"{performance['theater']}\n{performance['show']} · {performance['performance']}"
+            f"Одобренные заявки\n{performance['theater']}\n{performance['show']} · {performance['performance']}"
             if performance else "Одобренные заявки"
         )
         items = [
-            button(f"#{row['id']} · {(row['display_name'] or 'Студент')[:35]} · {row['quantity']} бил.", row["id"], "open")
+            button(f"#{row['id']} · {category_name(row['category'])[:41]} · {row['quantity']} бил.", row["id"], "open")
             for row in rows
         ]
-        back = list_button("← Показы", "shows", number)
+        back = (
+            list_button("← Карточка сеанса", "open_event", number)
+            if view == "event_report" else list_button("← Показы", "shows", number)
+        )
     text = page_title(title, index, pages, total) if items else f"{title}\nАктуальных заявок пока нет."
-    return text, page_markup(items, index, pages, lambda label, page: list_button(label, view, number, page), back)
+    markup = page_markup(items, index, pages, lambda label, page: list_button(label, view, number, page), back)
+    if by_event and items and markup:
+        text += f"\n\n{category_summary(approved_category_totals(number))}"
+        markup.inline_keyboard.insert(-1, [list_button("Скачать CSV", "export_approved", number)])
+    return text, markup
 
 
 def events_page(view: str, number: int, index: int):
@@ -200,7 +210,9 @@ async def list_events(message: Message) -> None:
     await message.answer(text, reply_markup=markup)
 
 
-@router.callback_query(AdminView.filter(F.view.in_({"queue", "all", "theaters", "shows", "accepted", "event_theaters", "events"})))
+@router.callback_query(AdminView.filter(F.view.in_({
+    "queue", "all", "theaters", "shows", "accepted", "event_report", "event_theaters", "events",
+})))
 async def change_page(callback: CallbackQuery, callback_data: AdminView) -> None:
     view, number, page = callback_data.view, callback_data.number, callback_data.page
     if view == "queue":
@@ -210,6 +222,20 @@ async def change_page(callback: CallbackQuery, callback_data: AdminView) -> None
     else:
         text, markup = approved_page(view, number, page)
     await update_card(callback, text, markup)
+
+
+@router.callback_query(AdminView.filter(F.view == "export_approved"))
+async def export_approved(callback: CallbackQuery, callback_data: AdminView) -> None:
+    rows = approved_event_export(callback_data.number)
+    if not rows:
+        await callback.answer("У сеанса пока нет актуальных одобрений.", show_alert=True)
+        return
+    await callback.answer()
+    if isinstance(callback.message, Message):
+        document = BufferedInputFile(approved_csv(rows), filename=f"approved-event-{callback_data.number}.csv")
+        await callback.message.answer_document(
+            document, caption=f"Одобренные заявки · {rows[0]['show']} · {rows[0]['performance']}",
+        )
 
 
 @router.callback_query(AdminView.filter(F.view.in_({"open_event", "review_close"})))
@@ -228,6 +254,7 @@ async def event_card(callback: CallbackQuery, callback_data: AdminView) -> None:
         ]
     else:
         rows = [
+            [list_button("Одобренные заявки и итоги", "event_report", number)],
             [list_button("Закрыть сеанс", "review_close", number)],
             [list_button("← Сеансы", "events", number)],
         ]

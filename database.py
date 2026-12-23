@@ -229,15 +229,38 @@ def approved_performances(theater_id: int, index: int, limit: int, path: Path = 
     """, (int(time()), theater_id), index, limit, path)
 
 
+APPROVED_REQUESTS = """
+    SELECT requests.*
+    FROM requests JOIN performances USING (theater, show, performance)
+    WHERE (? IS NULL OR performances.id = ?) AND requests.status = 'accepted'
+      AND performances.closed_at IS NULL
+      AND (performances.ends_at IS NULL OR performances.ends_at > ?)
+"""
+
+
 def approved_requests(performance_id: int | None, index: int, limit: int, path: Path = DATABASE):
-    return _page("""
-        SELECT requests.*
-        FROM requests JOIN performances USING (theater, show, performance)
-        WHERE (? IS NULL OR performances.id = ?) AND requests.status = 'accepted'
-          AND performances.closed_at IS NULL
-          AND (performances.ends_at IS NULL OR performances.ends_at > ?)
-        ORDER BY requests.id
-    """, (performance_id, performance_id, int(time())), index, limit, path)
+    return _page(
+        f"{APPROVED_REQUESTS} ORDER BY requests.id", (performance_id, performance_id, int(time())),
+        index, limit, path,
+    )
+
+
+def approved_category_totals(performance_id: int, path: Path = DATABASE) -> list[sqlite3.Row]:
+    with closing(sqlite3.connect(path)) as connection:
+        connection.row_factory = sqlite3.Row
+        return connection.execute(f"""
+            SELECT category, COUNT(*) AS applications, SUM(quantity) AS tickets
+            FROM ({APPROVED_REQUESTS}) GROUP BY category
+        """, (performance_id, performance_id, int(time()))).fetchall()
+
+
+def approved_event_export(performance_id: int, path: Path = DATABASE) -> list[sqlite3.Row]:
+    with closing(sqlite3.connect(path)) as connection:
+        connection.row_factory = sqlite3.Row
+        return connection.execute(f"""
+            SELECT id, theater, show, performance, category, quantity FROM ({APPROVED_REQUESTS})
+            ORDER BY id
+        """, (performance_id, performance_id, int(time()))).fetchall()
 
 
 def get_performance(number: int, path: Path = DATABASE) -> sqlite3.Row | None:
