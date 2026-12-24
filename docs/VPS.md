@@ -31,7 +31,7 @@ scp config.local.json "${theaterVps}:~/"
 scp $theaterBackup "${theaterVps}:~/theater-backup.zip"
 ```
 
-Если используете `catalog.local.json`, скопируйте его так же. Для переноса загруженных билетов используйте конфигурацию того же аккаунта Telegram-бота. Сохраните оригиналы файлов отдельно.
+Если используете `catalog.local.json`, скопируйте его так же. Для сохранения доступа к фото афиши используйте конфигурацию того же аккаунта Telegram-бота.
 
 Для действующего бота добавьте `administration_ids` в `/opt/theater-ticket-bot/config.local.json` и перезапустите службу. Проверьте, что ни один Telegram ID не указан одновременно в `admin_ids` и `administration_ids`. Каждый новый получатель отчёта должен открыть чат с ботом и отправить `/start`.
 

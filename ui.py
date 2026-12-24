@@ -113,10 +113,10 @@ def tariff_offer_text(request, checked: list[int], comment: str = "") -> str:
 
 def result_text(request, checked: list[int] | None = None) -> str:
     if request["status"] == "rejected":
-        return (
-            f"Заявка #{request['id']}\n\n{summary(request)}\n\n"
-            f"Вашу заявку отклонили по следующей причине: {request['comment']}"
-        )
+        text = f"Заявка #{request['id']}\n\n{summary(request)}"
+        if request["comment"]:
+            return f"{text}\n\nВашу заявку отклонили по следующей причине: {request['comment']}"
+        return f"{text}\n\nВашу заявку отклонили."
     text = f"Заявка #{request['id']} одобрена.\n\n{summary(request, checked)}"
     if request["comment"]:
         text += f"\n\n{request['comment']}"

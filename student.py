@@ -1,4 +1,4 @@
-from aiogram import Bot, F, Router
+from aiogram import F, Router
 from aiogram.filters import Command, StateFilter
 from aiogram.filters.callback_data import CallbackData
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
@@ -9,7 +9,6 @@ from database import cancel_request, get_request, is_current_approval, respond_t
 from roles import HasRole, Role
 from support_store import can_replace_link, latest_cases
 from tariffs import has_tariffs, saved_tariff_review
-from tickets import deliver_tickets, order_tickets
 from ui import (
     MY_REQUESTS, PAGE_SIZE, STATUS_LABELS, attendee_lines, attendee_tariff_lines, page_markup, page_title, summary, update_card,
 )
@@ -133,8 +132,6 @@ async def open_request(callback: CallbackQuery, callback_data: StudentView) -> N
             rows.insert(-1, [button("Проблема со ссылкой", "link_issue", request["id"])])
         if status != "cancelled":
             rows.insert(-1, [button("Вопрос по заявке", "ask", request["id"])])
-        if status == "accepted" and order_tickets(request["id"], callback.from_user.id):
-            rows.insert(0, [button("Получить билеты", "tickets", request["id"])])
         for case in latest_cases(request["id"]):
             subject = "Обращение по ссылке" if case["kind"] == "link" else "Вопрос по заявке"
             text += (
@@ -160,21 +157,9 @@ async def review_tariff_offer(callback: CallbackQuery, callback_data: StudentVie
     await update_card(callback, text, InlineKeyboardMarkup(inline_keyboard=[[button("Мои заявки", "list")]]))
 
 
-@router.callback_query(StudentView.filter(F.view == "demo_payment"))
-async def outdated_payment_button(callback: CallbackQuery) -> None:
+@router.callback_query(StudentView.filter(F.view.in_({"demo_payment", "tickets"})))
+async def outdated_application_button(callback: CallbackQuery) -> None:
     await callback.answer("Откройте карточку заявки в разделе «Мои заявки».", show_alert=True)
-
-
-@router.callback_query(StudentView.filter(F.view == "tickets"))
-async def retrieve_tickets(callback: CallbackQuery, callback_data: StudentView, bot: Bot) -> None:
-    await callback.answer()
-    user = callback.from_user.id
-    number = callback_data.number
-    async with archive_lock:
-        request = owned_request(number, user)
-        delivery = await deliver_tickets(bot, number, user) if is_current_approval(request) else None
-    if isinstance(callback.message, Message):
-        await callback.message.answer(delivery or "Для этой заявки сейчас нет доступных файлов билетов.")
 
 
 @router.callback_query(StudentView.filter(F.view == "cancel"))

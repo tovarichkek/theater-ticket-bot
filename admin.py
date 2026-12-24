@@ -34,14 +34,13 @@ from roles import HasRole, Role
 from student import approval_shortcut, tariff_choice
 from support import admin_router as support_router
 from tariffs import has_tariffs, requested_discounts, requested_total, saved_tariff_review, tariff_total
-from tickets import deliver_tickets
 from ui import (
     ADMIN_MENU, CANCEL, PAGE_SIZE, REAPPLY, SECRET_CODE, STATUS_LABELS, VIEW_QUEUE, keyboard, page_markup,
     attendee_lines, attendee_tariff_lines, page_title, result_text, summary, tariff_offer_text, update_card,
 )
 
 CONFIRM_DECISION = "Подтвердить решение"
-SKIP_APPROVAL_COMMENT = "Без комментария"
+SKIP_DECISION_COMMENT = "Без комментария"
 CONFIRM_ALL_DISCOUNTS = "Подтвердить все льготы"
 NO_DISCOUNTS = "Льготы не подтверждены"
 MAX_COMMENT = 700
@@ -415,13 +414,12 @@ def review_available(request, action: str) -> bool:
 
 async def ask_review_comment(message: Message, state: FSMContext, number: int, action: str) -> None:
     await state.set_state(Review.comment)
-    if action == "accepted":
-        await message.answer(
-            f"Добавьте сообщение по заявке #{number} или нажмите «Без комментария».",
-            reply_markup=keyboard(SKIP_APPROVAL_COMMENT, CANCEL),
-        )
-    else:
-        await message.answer(f"Напишите причину отклонения заявки #{number}.", reply_markup=keyboard(CANCEL))
+    prompt = (
+        f"Добавьте сообщение по заявке #{number} или нажмите «Без комментария»."
+        if action == "accepted"
+        else f"Укажите причину отклонения заявки #{number} или нажмите «Без комментария»."
+    )
+    await message.answer(prompt, reply_markup=keyboard(SKIP_DECISION_COMMENT, CANCEL))
 
 
 @router.callback_query(RequestAction.filter(F.action == "contact"))
@@ -472,7 +470,7 @@ async def record_comment(message: Message, state: FSMContext) -> None:
     if not comment or len(comment) > MAX_COMMENT:
         await message.answer(f"Введите комментарий от 1 до {MAX_COMMENT} символов.")
         return
-    if current["action"] == "accepted" and comment == SKIP_APPROVAL_COMMENT:
+    if current["action"] in ACTION_LABELS and comment == SKIP_DECISION_COMMENT:
         comment = ""
     draft = await state.update_data(comment=comment)
     await state.set_state(Review.confirm)
@@ -622,9 +620,6 @@ async def confirm_review(message: Message, state: FSMContext, bot: Bot, staff_id
             visitors = ""
             if draft["action"] == "accepted":
                 approved_request = get_request(number)
-                ticket_notice = await deliver_tickets(bot, number, approved_request["chat_id"])
-                if ticket_notice:
-                    delivery = f"{delivery}\n{ticket_notice}"
                 attendees = (
                     attendee_tariff_lines(approved_request) if has_tariffs(approved_request) else attendee_lines(approved_request)
                 )

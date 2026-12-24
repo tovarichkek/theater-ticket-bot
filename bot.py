@@ -554,7 +554,7 @@ async def main() -> None:
         for theater, shows in catalog.items()
         for show, performances in shows.items()
         for performance, session in performances.items()
-    ], demo_tickets=demo_catalog, starts={
+    ], starts={
         (theater, show, performance): int(event_time(session["starts_at"]).timestamp())
         for theater, shows in catalog.items()
         for show, performances in shows.items()

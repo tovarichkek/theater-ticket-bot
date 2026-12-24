@@ -12,7 +12,6 @@ PROJECT = Path(__file__).resolve().parent
 DATABASE = (TEST_DATA if test_mode() else PROJECT / "data") / "requests.sqlite3"
 ARCHIVE = DATABASE.with_name("archive.sqlite3")
 MAX_TICKETS = 10
-DEMO_PHOTO_ID = "local:demo-ticket"
 
 
 class PerformanceUnavailable(ValueError):
@@ -99,10 +98,6 @@ def initialize(path: Path = DATABASE) -> None:
             connection.execute("ALTER TABLE performances ADD COLUMN closed_by INTEGER")
         if "created_by" not in performance_columns:
             connection.execute("ALTER TABLE performances ADD COLUMN created_by INTEGER")
-        if "ticket_pack" not in performance_columns:
-            connection.execute("ALTER TABLE performances ADD COLUMN ticket_pack INTEGER NOT NULL DEFAULT 0")
-        if "demo_ticket" not in performance_columns:
-            connection.execute("ALTER TABLE performances ADD COLUMN demo_ticket INTEGER NOT NULL DEFAULT 0")
         for field, field_type in (("starts_at", "INTEGER"), ("description", "TEXT"), ("photo_id", "TEXT")):
             if field not in performance_columns:
                 connection.execute(f"ALTER TABLE performances ADD COLUMN {field} {field_type}")
@@ -208,10 +203,6 @@ def initialize(path: Path = DATABASE) -> None:
                 consumed_at INTEGER,
                 delivery_status TEXT CHECK (delivery_status IN ('pending', 'sending', 'sent', 'failed'))
             )
-        """)
-        connection.execute("""
-            CREATE INDEX IF NOT EXISTS ticket_files_category
-            ON ticket_files (performance_id, category_key, consumed_at, request_id)
         """)
         connection.execute("""
             CREATE INDEX IF NOT EXISTS ticket_files_request ON ticket_files (request_id)
@@ -372,20 +363,18 @@ def submit(chat_id: int, draft: dict, path: Path = DATABASE) -> int:
 
 
 def sync_performances(
-    seances: list[tuple[str, str, str, int | None]], path: Path = DATABASE, *, demo_tickets: bool = False,
+    seances: list[tuple[str, str, str, int | None]], path: Path = DATABASE, *,
     starts: dict[tuple[str, str, str], int] | None = None,
 ) -> None:
     starts = starts or {}
     with closing(sqlite3.connect(path)) as connection, connection:
-        connection.execute("UPDATE performances SET demo_ticket = 0 WHERE demo_ticket = 1")
         connection.executemany("""
-            INSERT INTO performances (theater, show, performance, ends_at, demo_ticket, starts_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO performances (theater, show, performance, ends_at, starts_at)
+            VALUES (?, ?, ?, ?, ?)
             ON CONFLICT (theater, show, performance) DO UPDATE SET
                 ends_at = COALESCE(excluded.ends_at, ends_at),
-                demo_ticket = CASE WHEN created_by IS NULL THEN excluded.demo_ticket ELSE 0 END,
                 starts_at = COALESCE(excluded.starts_at, starts_at)
-        """, [(*seance, int(demo_tickets), starts.get(seance[:3])) for seance in seances])
+        """, [(*seance, starts.get(seance[:3])) for seance in seances])
 
 
 def sync_inventory(
@@ -407,29 +396,24 @@ def sync_inventory(
 
 def create_event(
     theater: str, show: str, seance: str, ends_at: int, capacities: dict[str, int], admin_id: int,
-    path: Path = DATABASE, *, files: dict[str, list[dict]] | None = None,
+    path: Path = DATABASE, *,
     prices: dict[str, tuple[int, int]] | None = None, starts_at: int | None = None,
     description: str | None = None, photo_id: str | None = None,
 ) -> int | None:
-    if files is not None and (
-        files.keys() != capacities.keys() or any(len(files[label]) != count for label, count in capacities.items())
-    ):
-        raise ValueError("Для каждой категории нужен один файл на билет.")
     prices = prices or {}
     if prices and prices.keys() != capacities.keys():
         raise ValueError("Укажите две цены для каждой категории.")
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("PRAGMA foreign_keys = ON")
         event = connection.execute("""
-            INSERT INTO performances (id, theater, show, performance, ends_at, created_by, ticket_pack,
-                                      starts_at, description, photo_id)
+            INSERT INTO performances (id, theater, show, performance, ends_at, created_by, starts_at, description, photo_id)
             VALUES (MAX(
                 COALESCE((SELECT MAX(id) FROM performances), 0),
                 COALESCE((SELECT last_performance_id FROM reset_state), 0)
-            ) + 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) + 1, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (theater, show, performance) DO NOTHING
             RETURNING id
-        """, (theater, show, seance, ends_at, admin_id, files is not None, starts_at, description, photo_id)).fetchone()
+        """, (theater, show, seance, ends_at, admin_id, starts_at, description, photo_id)).fetchone()
         if event is None:
             return None
         number = event[0]
@@ -438,14 +422,6 @@ def create_event(
             VALUES (?, ?, ?, ?, ?, ?)
         """, [(number, category_key(label), label, capacity, *prices.get(label, (None, None)))
               for label, capacity in capacities.items()])
-        if files is not None:
-            connection.executemany("""
-                INSERT INTO ticket_files (performance_id, category_key, file_id, unique_id, kind)
-                VALUES (?, ?, ?, ?, ?)
-            """, [
-                (number, category_key(label), file["file_id"], file["unique_id"], file["kind"])
-                for label, documents in files.items() for file in documents
-            ])
         return number
 
 
@@ -477,13 +453,6 @@ def event_inventory(number: int, path: Path = DATABASE) -> list[tuple[str, int, 
             (label, capacity, _remaining(connection, event, key))
             for label, capacity, key in categories
         ]
-
-
-def known_ticket_file(unique_id: str, path: Path = DATABASE) -> bool:
-    with closing(sqlite3.connect(path)) as connection:
-        return connection.execute(
-            "SELECT 1 FROM ticket_files WHERE unique_id = ?", (unique_id,)
-        ).fetchone() is not None
 
 
 def _page(
@@ -728,8 +697,7 @@ def approve_request(
         now = int(time())
         connection.row_factory = sqlite3.Row
         request = connection.execute("""
-            SELECT requests.*, performances.id AS performance_id, performances.ends_at,
-                   performances.closed_at, performances.ticket_pack, performances.demo_ticket
+            SELECT requests.*, performances.ends_at, performances.closed_at
             FROM requests LEFT JOIN performances USING (theater, show, performance)
             WHERE requests.id = ? AND requests.status = 'new' AND requests.tariff_version = ?
         """, (number, version)).fetchone()
@@ -757,26 +725,6 @@ def approve_request(
                     WHERE id = ?
                 """, (review_json, number))
                 return "offered"
-        if request["ticket_pack"]:
-            files = connection.execute("""
-                SELECT id FROM ticket_files
-                WHERE performance_id = ? AND category_key = ? AND consumed_at IS NULL AND request_id IS NULL
-                ORDER BY id LIMIT ?
-            """, (request["performance_id"], request["category_key"], request["quantity"])).fetchall()
-            if len(files) < request["quantity"]:
-                raise InsufficientTickets(len(files))
-            connection.executemany("""
-                UPDATE ticket_files SET request_id = ?, consumed_at = ?, delivery_status = 'pending' WHERE id = ?
-            """, [(number, now, row["id"]) for row in files])
-        elif request["demo_ticket"]:
-            connection.executemany("""
-                INSERT INTO ticket_files (
-                    performance_id, category_key, file_id, unique_id, kind, request_id, consumed_at, delivery_status
-                ) VALUES (?, ?, ?, ?, 'photo', ?, ?, 'pending')
-            """, [
-                (request["performance_id"], request["category_key"], DEMO_PHOTO_ID, f"demo:{number}:{index}", number, now)
-                for index in range(1, request["quantity"] + 1)
-            ])
         connection.execute(
             "UPDATE requests SET status = 'accepted', tariff_review_json = ? WHERE id = ?", (review_json, number),
         )
