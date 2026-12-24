@@ -493,7 +493,7 @@ async def main() -> None:
         for theater, shows in catalog.items()
         for show, performances in shows.items()
         for performance, session in performances.items()
-    ])
+    ], demo_tickets=demo_catalog)
     sync_inventory([
         (theater, show, performance, category, capacity)
         for theater, shows in catalog.items()

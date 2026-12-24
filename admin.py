@@ -108,6 +108,10 @@ async def show_request(message: Message, number: int) -> None:
         return
     status = request["status"]
     text = f"Заявка #{number} {STATUS_LABELS[status]}.\n\n{summary(request)}"
+    student = request["display_name"] or "Telegram-пользователь"
+    username = request["username"]
+    tag = f" · @{username}" if username else ""
+    text += f"\n\nСтудент — {student}{tag}\nTelegram ID — {request['chat_id']}"
     if request["membership_confirmed"] is not None:
         member = "член профсоюза" if request["membership_confirmed"] else "не член профсоюза"
         text += f"\nСтатус — {member} (со слов студента)."
@@ -121,10 +125,9 @@ async def show_request(message: Message, number: int) -> None:
         if delivery_status in {"pending", "failed"} and status != "payment_expired":
             buttons.append([button("Отправить уведомление", number, "notify")])
         if is_current_approval(request):
-            student = request["display_name"] or "Telegram-пользователь"
-            username = f" · @{request['username']}" if request["username"] else ""
-            text += f"\n\nСтудент — {student}{username}\nTelegram ID — {request['chat_id']}"
             buttons.append([button("Написать студенту", number, "contact")])
+    if username:
+        buttons.append([InlineKeyboardButton(text="Открыть чат в Telegram", url=f"https://t.me/{username}")])
     await message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None)
 
 
@@ -132,7 +135,12 @@ def queue_page(after: int, index: int):
     rows, index, pages, total = new_requests(after, index, PAGE_SIZE)
     if not rows:
         return "В очереди больше нет заявок.", None
-    items = [button(f"#{row['id']} · {row['show'][:43]} · {row['quantity']} бил.", row["id"], "open") for row in rows]
+    items = []
+    for row in rows:
+        student = row["display_name"] or f"ID {row['chat_id']}"
+        contact = f"@{row['username']}" if row["username"] else student[:25]
+        label = f"#{row['id']} · {contact} · {row['show'][:24]} · {row['quantity']} бил."
+        items.append(button(label, row["id"], "open"))
     return page_title("Новые заявки", index, pages, total), page_markup(
         items, index, pages, lambda label, page: list_button(label, "queue", after, page),
     )

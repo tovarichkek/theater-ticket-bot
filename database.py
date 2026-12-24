@@ -11,6 +11,7 @@ DATABASE = (TEST_DATA if test_mode() else PROJECT / "data") / "requests.sqlite3"
 ARCHIVE = DATABASE.with_name("archive.sqlite3")
 MAX_TICKETS = 10
 RESERVATION_MINUTES = 15
+DEMO_PHOTO_ID = "local:demo-ticket"
 
 
 class PerformanceUnavailable(ValueError):
@@ -99,6 +100,8 @@ def initialize(path: Path = DATABASE) -> None:
             connection.execute("ALTER TABLE performances ADD COLUMN created_by INTEGER")
         if "ticket_pack" not in performance_columns:
             connection.execute("ALTER TABLE performances ADD COLUMN ticket_pack INTEGER NOT NULL DEFAULT 0")
+        if "demo_ticket" not in performance_columns:
+            connection.execute("ALTER TABLE performances ADD COLUMN demo_ticket INTEGER NOT NULL DEFAULT 0")
         connection.execute("""
             INSERT OR IGNORE INTO performances (theater, show, performance)
             SELECT DISTINCT theater, show, performance FROM requests
@@ -327,12 +330,17 @@ def submit(chat_id: int, draft: dict, path: Path = DATABASE) -> int:
         return number
 
 
-def sync_performances(seances: list[tuple[str, str, str, int | None]], path: Path = DATABASE) -> None:
+def sync_performances(
+    seances: list[tuple[str, str, str, int | None]], path: Path = DATABASE, *, demo_tickets: bool = False,
+) -> None:
     with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("UPDATE performances SET demo_ticket = 0 WHERE demo_ticket = 1")
         connection.executemany("""
-            INSERT INTO performances (theater, show, performance, ends_at) VALUES (?, ?, ?, ?)
-            ON CONFLICT (theater, show, performance) DO UPDATE SET ends_at = COALESCE(excluded.ends_at, ends_at)
-        """, seances)
+            INSERT INTO performances (theater, show, performance, ends_at, demo_ticket) VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (theater, show, performance) DO UPDATE SET
+                ends_at = COALESCE(excluded.ends_at, ends_at),
+                demo_ticket = CASE WHEN created_by IS NULL THEN excluded.demo_ticket ELSE 0 END
+        """, [(*seance, int(demo_tickets)) for seance in seances])
 
 
 def sync_inventory(
@@ -446,7 +454,7 @@ def _page(
 
 def new_requests(after: int, index: int, limit: int, path: Path = DATABASE):
     return _page("""
-            SELECT id, theater, show, performance, category, quantity, notes
+            SELECT id, theater, show, performance, category, quantity, notes, display_name, username, chat_id
             FROM requests
             WHERE status = 'new' AND id > ?
             ORDER BY id
@@ -685,8 +693,10 @@ def confirm_demo_payment(number: int, chat_id: int, path: Path = DATABASE) -> st
         connection.execute("BEGIN IMMEDIATE")
         now = int(time())
         request = connection.execute("""
-            SELECT requests.status, payments.expires_at, payments.confirmed_at,
-                   performances.closed_at, performances.ends_at, performances.ticket_pack, requests.quantity
+            SELECT requests.status, requests.quantity, requests.category_key,
+                   payments.expires_at, payments.confirmed_at,
+                   performances.id AS performance_id, performances.closed_at, performances.ends_at,
+                   performances.ticket_pack, performances.demo_ticket
             FROM requests JOIN payments ON payments.request_id = requests.id
             LEFT JOIN performances USING (theater, show, performance)
             WHERE requests.id = ? AND requests.chat_id = ? AND payments.mode = 'demo'
@@ -710,6 +720,15 @@ def confirm_demo_payment(number: int, chat_id: int, path: Path = DATABASE) -> st
             """, (now, number))
             if updated.rowcount != request["quantity"]:
                 raise sqlite3.IntegrityError("Не удалось подтвердить резерв файлов для всех билетов.")
+        elif request["demo_ticket"]:
+            connection.executemany("""
+                INSERT INTO ticket_files (
+                    performance_id, category_key, file_id, unique_id, kind, request_id, consumed_at, delivery_status
+                ) VALUES (?, ?, ?, ?, 'photo', ?, ?, 'pending')
+            """, [
+                (request["performance_id"], request["category_key"], DEMO_PHOTO_ID, f"demo:{number}:{index}", number, now)
+                for index in range(1, request["quantity"] + 1)
+            ])
         connection.execute("UPDATE payments SET confirmed_at = ? WHERE request_id = ?", (now, number))
         connection.execute("UPDATE requests SET status = 'accepted' WHERE id = ?", (number,))
         return "confirmed"

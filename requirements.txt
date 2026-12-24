@@ -1,3 +1,4 @@
 aiogram==3.34.0
 pydantic==2.14.4
 reportlab==5.2.0
+pillow==13.0.0

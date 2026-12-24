@@ -1,6 +1,8 @@
 import logging
 import sqlite3
 from contextlib import closing
+from functools import cache
+from io import BytesIO
 from pathlib import Path
 
 from aiogram import Bot
@@ -11,8 +13,10 @@ from aiogram.exceptions import (
     TelegramNotFound,
     TelegramRetryAfter,
 )
+from aiogram.types import BufferedInputFile
+from PIL import Image
 
-from database import DATABASE
+from database import DATABASE, DEMO_PHOTO_ID
 
 
 def order_tickets(number: int, chat_id: int, path: Path = DATABASE) -> list[sqlite3.Row]:
@@ -43,6 +47,13 @@ def finish_ticket(file_number: int, sent: bool, path: Path = DATABASE) -> None:
         """, ("sent" if sent else "failed", file_number))
 
 
+@cache
+def demo_photo() -> bytes:
+    buffer = BytesIO()
+    Image.new("RGB", (640, 360), "white").save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
 async def deliver_tickets(bot: Bot, number: int, chat_id: int) -> str | None:
     tickets = order_tickets(number, chat_id)
     if not tickets:
@@ -53,9 +64,14 @@ async def deliver_tickets(bot: Bot, number: int, chat_id: int) -> str | None:
         if not claim_ticket(ticket["id"], number):
             uncertain |= ticket["delivery_status"] == "sending"
             continue
-        caption = f"Билет {index} из {len(tickets)} по заявке #{number}"
+        demo = ticket["file_id"] == DEMO_PHOTO_ID
+        label = "Демо-билет" if demo else "Билет"
+        caption = f"{label} {index} из {len(tickets)} по заявке #{number}"
         try:
-            if ticket["kind"] == "photo":
+            if demo:
+                photo = BufferedInputFile(demo_photo(), filename="demo-ticket.png")
+                await bot.send_photo(chat_id, photo, caption=caption)
+            elif ticket["kind"] == "photo":
                 await bot.send_photo(chat_id, ticket["file_id"], caption=caption)
             else:
                 await bot.send_document(chat_id, ticket["file_id"], caption=caption)
