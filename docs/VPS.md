@@ -47,14 +47,14 @@ sudo bash deploy/install.sh "$HOME/config.local.json"
 
 ## Обновление и восстановление
 
-Обновляйте код из папки клона. Перед установкой сохраните снимок и остановите службы.
+Скопируйте `deploy/update.sh` в `/root/update-theater-bot.sh` и запускайте от root при каждом обновлении.
 
 ```bash
-git pull --ff-only
-sudo systemctl start theater-bot-backup.service
-sudo systemctl stop theater-bot-backup.timer theater-bot-backup.service theater-bot.service
-sudo bash deploy/install.sh
-sudo bash deploy/start.sh
+bash /root/update-theater-bot.sh
 ```
 
-При обычном обновлении используются текущие настройки и базы. Чтобы восстановить данные, остановите те же службы, выполните `sudo bash deploy/restore.sh /путь/к/снимку.zip` и снова запустите `start.sh`. Скрипт проверит обе базы и сохранит прежнюю папку данных отдельно.
+По умолчанию скрипт работает с клоном `/root/theater-ticket-bot`. Если клон лежит в другой папке, передайте её первым аргументом. Если файл уже есть в клоне на VPS, можно запустить `bash deploy/update.sh "$PWD"` из его корня.
+
+Скрипт скачивает изменения через `git pull --ff-only`, создаёт и проверяет ZIP обеих баз, затем останавливает службы, устанавливает код и запускает бота. Используются текущие настройки и базы в `/opt/theater-ticket-bot`. Путь к ZIP выводится в терминале. После запуска проверьте `/start` в Telegram.
+
+Для восстановления остановите `theater-bot-backup.timer`, `theater-bot-backup.service` и `theater-bot.service`. Из папки клона выполните `sudo bash deploy/restore.sh /путь/к/снимку.zip` и `sudo bash deploy/start.sh`. Скрипт проверит обе базы и сохранит прежнюю папку данных отдельно.
