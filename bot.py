@@ -26,7 +26,7 @@ from database import (
 )
 from event_creation import CREATE_EVENT
 from event_info import event_time, send_event_card
-from notifications import notification_loop, router as notifications_router, set_subscription, subscribe_chat
+from notifications import SEND_TIME, notification_loop, router as notifications_router, set_subscription, subscribe_chat
 from report_handlers import router as report_router
 from roles import HasRole, Role, configured_roles, role_of
 from student import router as student_router
@@ -211,7 +211,7 @@ async def start(
     if role == Role.ADMINISTRATION:
         set_subscription(chat_id, "administration_report", True)
         await message.answer(
-            "Ежедневный отчёт для администрации подключён. Он приходит в 12:00 МСК.",
+            f"Ежедневный отчёт для администрации подключён. Он приходит в {SEND_TIME}.",
             reply_markup=ReplyKeyboardRemove(),
         )
         return

@@ -20,13 +20,19 @@ from report import report_messages, session_totals
 from roles import HasRole, Role, role_of
 from ui import ADMIN_MENU, MAIN_MENU, SUBSCRIPTIONS, keyboard
 
+SEND_HOUR = 12
+SEND_TIME = f"{SEND_HOUR:02d}:00 МСК"
 LABELS = {
     "reminders": "Напоминания о спектаклях",
     "weekly": "Еженедельная афиша",
     "admin_digest": "Сводка и отчёт для админов",
     "administration_report": "Ежедневный отчёт для администрации",
 }
-MENU_TEXT = "Рассылки\n\nНажмите кнопку внизу экрана, чтобы включить или отключить рассылку."
+SCHEDULE = {
+    "reminders": f"За день до спектакля в {SEND_TIME}, если ваша заявка одобрена.",
+    "weekly": f"Каждый понедельник в {SEND_TIME}. Бот присылает карточки предстоящих сеансов.",
+    "admin_digest": f"Ежедневно в {SEND_TIME}. Текстовый отчёт, число новых заявок и открытых обращений.",
+}
 BACK_TO_MENU = "Вернуться в главное меню"
 router = Router()
 router.message.filter(F.chat.type == "private", HasRole(Role.STUDENT, Role.ADMIN))
@@ -98,7 +104,11 @@ async def open_preferences(
     available = topics(chat_id, admin_ids, administration_ids or set())
     await state.clear()
     await state.set_state(SubscriptionMenu.settings)
-    await message.answer(MENU_TEXT, reply_markup=preferences_markup(chat_id, available))
+    schedule = "\n\n".join(f"{LABELS[kind]}\n{SCHEDULE[kind]}" for kind in available)
+    await message.answer(
+        f"Рассылки\n\n{schedule}\n\nНажмите кнопку внизу, чтобы включить или отключить рассылку.",
+        reply_markup=preferences_markup(chat_id, available),
+    )
 
 
 @router.message(SubscriptionMenu.settings, F.text.in_(PREFERENCE_ACTIONS.keys()))
@@ -112,7 +122,10 @@ async def toggle_preference(
         await message.answer("Эта подписка недоступна.", reply_markup=preferences_markup(chat_id, available))
         return
     set_subscription(chat_id, kind, enabled)
-    await message.answer(subscription_button(kind, enabled), reply_markup=preferences_markup(chat_id, available))
+    await message.answer(
+        f"{subscription_button(kind, enabled)}\n{SCHEDULE[kind]}",
+        reply_markup=preferences_markup(chat_id, available),
+    )
 
 
 @router.message(SubscriptionMenu.settings, F.text == BACK_TO_MENU)
@@ -265,7 +278,7 @@ async def deliver_job(bot: Bot, day: str, job: tuple[str, int, int], staff_ids: 
 
 async def run_notifications(bot: Bot, admin_ids: set[int], administration_ids: set[int], now: datetime) -> float:
     now = now.astimezone(MOSCOW)
-    if now.hour < 12:
+    if now.hour < SEND_HOUR:
         return 0
     day = now.date().isoformat()
     for job in scheduled_jobs(now, admin_ids, administration_ids):
