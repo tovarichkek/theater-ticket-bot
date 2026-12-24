@@ -240,6 +240,19 @@ def initialize(path: Path = DATABASE) -> None:
                 PRIMARY KEY (day, kind, chat_id, item)
             )
         """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS event_cancellation_notices (
+                performance_id INTEGER NOT NULL REFERENCES performances (id),
+                chat_id INTEGER NOT NULL,
+                request_ids TEXT NOT NULL,
+                send_after INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (performance_id, chat_id)
+            )
+        """)
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS event_cancellation_due
+            ON event_cancellation_notices (send_after, performance_id, chat_id)
+        """)
 
 
 def migrate_old_reservations(connection: sqlite3.Connection) -> None:

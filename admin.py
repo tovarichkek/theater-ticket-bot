@@ -325,7 +325,10 @@ async def event_card(callback: CallbackQuery, callback_data: AdminView) -> None:
         return
     text = f"{event['theater']}\n{event['show']} · {event['performance']}\nЗаписей для архива — {event['request_count']}."
     if callback_data.view == "review_close":
-        text += "\n\nСеанс исчезнет из афиши. Все его заявки будут перенесены в архив."
+        text += (
+            "\n\nСеанс исчезнет из афиши. Бот отменит активные заявки и перенесёт их в архив. "
+            "Студенты, чьи заявки ждут решения или согласия с ценой, получат уведомление об отмене."
+        )
         rows = [
             [list_button("Подтвердить закрытие", "close_event", number)],
             [list_button("← Вернуться к сеансу", "open_event", number)],
@@ -346,10 +349,10 @@ async def event_card(callback: CallbackQuery, callback_data: AdminView) -> None:
 
 
 @router.callback_query(AdminView.filter(F.view == "close_event"))
-async def confirm_close_event(callback: CallbackQuery, callback_data: AdminView) -> None:
+async def confirm_close_event(callback: CallbackQuery, callback_data: AdminView, staff_ids: set[int]) -> None:
     try:
         async with archive_lock:
-            total = await asyncio.to_thread(close_event, callback_data.number, callback.from_user.id)
+            total = await asyncio.to_thread(close_event, callback_data.number, callback.from_user.id, staff_ids=staff_ids)
     except (sqlite3.Error, OSError, RuntimeError) as error:
         logging.warning("Закрытие сеанса #%d отложено: %s", callback_data.number, error)
         await callback.answer("Не удалось сохранить архив. Сеанс остаётся открытым.", show_alert=True)
@@ -358,7 +361,12 @@ async def confirm_close_event(callback: CallbackQuery, callback_data: AdminView)
         await callback.answer("Сеанс уже закрыт или недоступен.", show_alert=True)
         return
     markup = InlineKeyboardMarkup(inline_keyboard=[[list_button("← Сеансы", "events", callback_data.number)]])
-    await update_card(callback, f"Сеанс закрыт. Заявок перенесено в архив — {total}.", markup)
+    await update_card(
+        callback,
+        f"Сеанс закрыт. Заявок перенесено в архив — {total}.\n"
+        "Бот отправит уведомления студентам по заявкам, которые ждали решения или согласия с ценой.",
+        markup,
+    )
 
 
 @router.message(Command("request"))

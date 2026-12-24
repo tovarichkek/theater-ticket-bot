@@ -8,6 +8,7 @@ from time import time
 from database import ARCHIVE, DATABASE
 
 archive_lock = asyncio.Lock()
+UNDECIDED = {"new", "awaiting_tariff"}
 
 
 @contextmanager
@@ -69,7 +70,11 @@ def move_requests(connection: sqlite3.Connection, rows: list[sqlite3.Row], reaso
         files = connection.execute("SELECT * FROM ticket_files WHERE request_id = ? ORDER BY id", (number,)).fetchall()
         if decision is None and row["status"] == "accepted":
             raise sqlite3.IntegrityError(f"У одобренной заявки #{number} отсутствует решение.")
-        request_json = json.dumps(dict(row), ensure_ascii=False)
+        request = dict(row)
+        if reason == "event_closed" and (row["status"] in UNDECIDED or row["status"] == "accepted"):
+            request["status_before_event_cancel"] = row["status"]
+            request["status"] = "cancelled"
+        request_json = json.dumps(request, ensure_ascii=False)
         decision_json = json.dumps(dict(decision) if decision else None, ensure_ascii=False)
         connection.execute("""
             INSERT INTO history.archived_requests (
@@ -102,7 +107,9 @@ def archive_expired(
         return sum(archive_event(connection, event, "completed") for event in events)
 
 
-def archive_event(connection: sqlite3.Connection, event: sqlite3.Row, reason: str) -> int:
+def archive_event(
+    connection: sqlite3.Connection, event: sqlite3.Row, reason: str, staff_ids: set[int] | None = None,
+) -> int:
     connection.execute("""
         INSERT INTO history.archived_events (id, event_json) VALUES (?, ?)
     """, (event["id"], json.dumps(dict(event), ensure_ascii=False)))
@@ -112,10 +119,21 @@ def archive_event(connection: sqlite3.Connection, event: sqlite3.Row, reason: st
         WHERE performances.id = ?
         ORDER BY requests.id
     """, (event["id"],)).fetchall()
+    if reason == "event_closed":
+        recipients = {}
+        for row in rows:
+            if row["status"] in UNDECIDED and (staff_ids is None or row["chat_id"] not in staff_ids):
+                recipients.setdefault(row["chat_id"], []).append(row["id"])
+        connection.executemany("""
+            INSERT INTO event_cancellation_notices (performance_id, chat_id, request_ids) VALUES (?, ?, ?)
+        """, [(event["id"], chat_id, json.dumps(numbers)) for chat_id, numbers in recipients.items()])
     return move_requests(connection, rows, reason)
 
 
-def close_event(number: int, admin_id: int, database: Path = DATABASE, archive: Path = ARCHIVE) -> int | None:
+def close_event(
+    number: int, admin_id: int, database: Path = DATABASE, archive: Path = ARCHIVE,
+    *, staff_ids: set[int] | None = None,
+) -> int | None:
     with archive_transaction(database, archive) as connection:
         now = int(time())
         event = connection.execute("""
@@ -126,7 +144,7 @@ def close_event(number: int, admin_id: int, database: Path = DATABASE, archive: 
         if event is None:
             return None
         prepare_history(connection)
-        return archive_event(connection, event, "event_closed")
+        return archive_event(connection, event, "event_closed", staff_ids)
 
 
 def clear_bot_data(database: Path = DATABASE, archive: Path = ARCHIVE) -> None:
@@ -140,7 +158,7 @@ def clear_bot_data(database: Path = DATABASE, archive: Path = ARCHIVE) -> None:
         """)
         for table in (
             "ticket_files", "link_cases", "payments", "decisions", "requests",
-            "performance_categories", "performances", "membership_profiles",
+            "event_cancellation_notices", "performance_categories", "performances", "membership_profiles",
             "notification_deliveries", "notification_preferences",
             "history.archived_requests", "history.archived_events",
         ):

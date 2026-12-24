@@ -5,9 +5,12 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, time, timedelta
 from pathlib import Path
+from time import time as unix_time
 
 from aiogram import Bot, F, Router
-from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
+from aiogram.exceptions import (
+    TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramNotFound, TelegramRetryAfter,
+)
 from aiogram.filters.callback_data import CallbackData
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -288,11 +291,78 @@ async def run_notifications(bot: Bot, admin_ids: set[int], administration_ids: s
     return 0
 
 
+def next_cancellation_notice(path: Path = DATABASE) -> sqlite3.Row | None:
+    with closing(sqlite3.connect(path)) as connection:
+        connection.row_factory = sqlite3.Row
+        return connection.execute("""
+            SELECT event_cancellation_notices.*, theater, show, performance
+            FROM event_cancellation_notices JOIN performances ON performances.id = performance_id
+            WHERE send_after <= ?
+            ORDER BY send_after, performance_id, chat_id
+            LIMIT 1
+        """, (int(unix_time()),)).fetchone()
+
+
+def finish_cancellation_notice(notice: sqlite3.Row, path: Path = DATABASE, *, retry_in: int = 0) -> None:
+    key = notice["performance_id"], notice["chat_id"]
+    with closing(sqlite3.connect(path)) as connection, connection:
+        if retry_in:
+            connection.execute("""
+                UPDATE event_cancellation_notices SET send_after = ?
+                WHERE performance_id = ? AND chat_id = ?
+            """, (int(unix_time()) + retry_in, *key))
+        else:
+            connection.execute("""
+                DELETE FROM event_cancellation_notices WHERE performance_id = ? AND chat_id = ?
+            """, key)
+
+
+def cancellation_notice_text(notice: sqlite3.Row) -> str:
+    numbers = json.loads(notice["request_ids"])
+    labels = ", ".join(f"#{number}" for number in numbers[:8])
+    if len(numbers) > 8:
+        labels += f" и ещё {len(numbers) - 8}"
+    details = f"{notice['theater']} · {notice['show']} · {notice['performance']}"
+    if len(numbers) == 1:
+        decision = f"Ваша заявка {labels} отменена."
+    else:
+        decision = f"Ваши заявки отменены — {labels}."
+    return f"К сожалению, сеанс отменён.\n{details}\n\n{decision}"
+
+
+async def send_cancellation_notices(bot: Bot, staff_ids: set[int]) -> int:
+    while True:
+        async with archive_lock:
+            notice = next_cancellation_notice()
+            if notice is None:
+                return 0
+            if notice["chat_id"] in staff_ids:
+                finish_cancellation_notice(notice)
+                continue
+            try:
+                await bot.send_message(notice["chat_id"], cancellation_notice_text(notice))
+            except TelegramRetryAfter as error:
+                retry_in = max(1, error.retry_after)
+                finish_cancellation_notice(notice, retry_in=retry_in)
+                return retry_in
+            except (TelegramBadRequest, TelegramForbiddenError, TelegramNotFound) as error:
+                logging.warning("Уведомление об отмене сеанса отклонено Telegram: %s", type(error).__name__)
+                finish_cancellation_notice(notice)
+            except TelegramAPIError as error:
+                logging.warning("Уведомление об отмене сеанса отложено: %s", type(error).__name__)
+                finish_cancellation_notice(notice, retry_in=60)
+            else:
+                finish_cancellation_notice(notice)
+        await asyncio.sleep(0.06)
+
+
 async def notification_loop(bot: Bot, admin_ids: set[int], administration_ids: set[int]) -> None:
     while True:
         retry_after = 0
         try:
-            retry_after = await run_notifications(bot, admin_ids, administration_ids, datetime.now(MOSCOW))
+            retry_after = await send_cancellation_notices(bot, admin_ids | administration_ids)
+            if not retry_after:
+                retry_after = await run_notifications(bot, admin_ids, administration_ids, datetime.now(MOSCOW))
         except (OSError, sqlite3.Error) as error:
             logging.warning("Рассылки отложены: %s", type(error).__name__)
         await asyncio.sleep(max(30, retry_after))
