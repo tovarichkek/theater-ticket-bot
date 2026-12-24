@@ -51,7 +51,7 @@ async def begin_issue(message: Message, state: FSMContext, number: int, chat_id:
         await message.answer("Выберите свою заявку в разделе «Мои заявки».")
         return
     if kind == "link" and not can_replace_link(request):
-        await message.answer("Сообщить о ссылке можно из своей заявки с действующей бронью или одобрением.")
+        await message.answer("Сообщить о ссылке можно из своей актуальной одобренной заявки.")
         return
     case = latest_case(number, kind=kind)
     if case and case["answer"] is None:
@@ -220,7 +220,7 @@ async def send_reply(message: Message, state: FSMContext, bot: Bot) -> None:
             chat_id = answer_case(draft["case_number"], message.from_user.id, draft["answer"], draft["link"])
         except LinkNoLongerAvailable:
             await state.clear()
-            await message.answer("Заявка или бронь уже закрыта. Можно открыть обращение и ответить без новой ссылки.",
+            await message.answer("Заявка уже закрыта. Можно открыть обращение и ответить без новой ссылки.",
                                  reply_markup=keyboard(APPLY, MY_REQUESTS))
             return
         await state.clear()

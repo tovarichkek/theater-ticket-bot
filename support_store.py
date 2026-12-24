@@ -6,11 +6,9 @@ from time import time
 from database import DATABASE, _page
 
 LINK_REQUEST = """
-    SELECT requests.id, requests.chat_id, requests.status, performances.ends_at, performances.closed_at,
-           payments.expires_at AS payment_expires_at
+    SELECT requests.id, requests.chat_id, requests.status, performances.ends_at, performances.closed_at
     FROM requests
     LEFT JOIN performances USING (theater, show, performance)
-    LEFT JOIN payments ON payments.request_id = requests.id
     WHERE requests.id = ?
 """
 
@@ -21,9 +19,7 @@ def can_replace_link(request: sqlite3.Row | None) -> bool:
     now = int(time())
     if request["ends_at"] is not None and request["ends_at"] <= now:
         return False
-    return request["status"] == "accepted" or (
-        request["status"] == "awaiting_payment" and request["payment_expires_at"] > now
-    )
+    return request["status"] == "accepted"
 
 
 def open_case(
@@ -105,10 +101,7 @@ def answer_case(
         if link:
             if case["kind"] != "link" or not can_replace_link(request):
                 raise LinkNoLongerAvailable
-            if request["status"] == "awaiting_payment":
-                connection.execute("UPDATE payments SET link = ? WHERE request_id = ?", (link, number))
-            else:
-                connection.execute("UPDATE decisions SET link = ? WHERE request_id = ?", (link, number))
+            connection.execute("UPDATE decisions SET link = ? WHERE request_id = ?", (link, number))
         connection.execute("""
             UPDATE link_cases SET admin_id = ?, answer = ?, replacement_link = ?, answered_at = CURRENT_TIMESTAMP
             WHERE id = ?

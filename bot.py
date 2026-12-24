@@ -22,14 +22,17 @@ from archive import archive_expired, archive_lock
 from catalog import category_key, category_name
 from database import (
     MAX_TICKETS, PROJECT, InsufficientTickets, MembershipRequired, PerformanceUnavailable, available_tickets, closed_performances,
-    catalog_import_enabled, expire_payments, initialize, managed_sessions, submit, sync_inventory, sync_performances,
+    catalog_import_enabled, event_details, initialize, managed_sessions, submit, sync_inventory, sync_performances,
     membership_status, record_membership, seat_prices,
 )
 from event_creation import CREATE_EVENT
+from event_info import event_time, send_event_card
+from notifications import notification_loop, router as notifications_router, subscribe_chat
+from report_handlers import router as report_router
 from student import router as student_router
 from support import student_router as link_support_router
 from test_storage import test_lock, test_mode
-from ui import ADMIN_MENU, APPLY, CANCEL, MAIN_MENU, MEMBERSHIP, MY_REQUESTS, REAPPLY, keyboard, summary
+from ui import ADMIN_MENU, APPLY, CANCEL, MAIN_MENU, MEMBERSHIP, MY_REQUESTS, REAPPLY, attendee_lines, keyboard, summary
 
 SKIP = "Без пожеланий"
 CONFIRM = "Подтвердить заявку"
@@ -39,6 +42,7 @@ PUBLIC_COMMANDS = [
     BotCommand(command="help", description="Показать список команд"),
     BotCommand(command="my", description="Посмотреть свои заявки"),
     BotCommand(command="membership", description="Указать или посмотреть статус в профсоюзе"),
+    BotCommand(command="subscriptions", description="Настроить рассылки"),
     BotCommand(command="myapproved", description="Посмотреть свои одобренные заявки"),
     BotCommand(command="link", description="Сообщить о проблеме со ссылкой"),
     BotCommand(command="ask", description="Задать вопрос по заявке"),
@@ -52,8 +56,8 @@ ADMIN_COMMANDS = [
     BotCommand(command="newevent", description="Создать сеанс и указать запас билетов"),
     BotCommand(command="request", description="Открыть заявку по номеру"),
     BotCommand(command="support", description="Посмотреть обращения студентов"),
-    BotCommand(command="report", description="Получить сводку для администрации"),
 ]
+REPORT_COMMAND = BotCommand(command="report", description="Получить отчёт по одобренным заявкам")
 
 router = Router()
 router.message.filter(F.chat.type == "private")
@@ -65,6 +69,7 @@ class Application(StatesGroup):
     performance = State()
     category = State()
     quantity = State()
+    attendees = State()
     notes = State()
     confirmation = State()
 
@@ -95,8 +100,11 @@ def session_details(session) -> tuple[list[str], int | None]:
 def valid_catalog(branch: object, depth: int = 3) -> bool:
     if depth == 0:
         try:
-            categories, _ = session_details(branch)
-        except (ValueError, OverflowError, OSError):
+            categories, ends_at = session_details(branch)
+            if isinstance(branch, dict) and "starts_at" in branch:
+                if event_time(branch["starts_at"]).timestamp() >= ends_at:
+                    return False
+        except (TypeError, ValueError, OverflowError, OSError):
             return False
         if not isinstance(categories, list) or not categories or not all(
             isinstance(label, str) and 0 < len(label) <= 100 and label != CANCEL
@@ -157,7 +165,6 @@ async def archive_loop() -> None:
     while True:
         try:
             async with archive_lock:
-                await asyncio.to_thread(expire_payments)
                 count = await asyncio.to_thread(archive_expired)
             if count:
                 logging.info("Заявок перенесено в архив: %d", count)
@@ -166,16 +173,17 @@ async def archive_loop() -> None:
         await asyncio.sleep(60)
 
 
-async def register_commands(bot: Bot, admin_ids: set[int]) -> None:
+async def register_commands(bot: Bot, admin_ids: set[int], administration_ids: set[int]) -> None:
     try:
         await bot.set_my_commands(PUBLIC_COMMANDS)
     except TelegramAPIError as error:
         logging.warning("Меню команд Telegram не обновлено: %s", type(error).__name__)
     updated = 0
-    for user_id in sorted(admin_ids):
+    for user_id in sorted(admin_ids | administration_ids):
         try:
             await bot.set_my_commands(
-                PUBLIC_COMMANDS + ADMIN_COMMANDS, scope=BotCommandScopeChat(chat_id=user_id)
+                PUBLIC_COMMANDS + (ADMIN_COMMANDS if user_id in admin_ids else []) + [REPORT_COMMAND],
+                scope=BotCommandScopeChat(chat_id=user_id),
             )
             updated += 1
         except TelegramAPIError as error:
@@ -186,6 +194,7 @@ async def register_commands(bot: Bot, admin_ids: set[int]) -> None:
 @router.message(CommandStart())
 async def start(message: Message, state: FSMContext, admin_ids: set[int]) -> None:
     await state.clear()
+    subscribe_chat(message.chat.id)
     is_admin = message.from_user is not None and message.from_user.id in admin_ids
     await message.answer("Здесь можно подать заявку на билеты.", reply_markup=ADMIN_MENU if is_admin else MAIN_MENU)
 
@@ -225,9 +234,12 @@ async def my_id(message: Message) -> None:
 
 
 @router.message(Command("help"))
-async def help_commands(message: Message, admin_ids: set[int]) -> None:
-    is_admin = message.from_user is not None and message.from_user.id in admin_ids
+async def help_commands(message: Message, admin_ids: set[int], administration_ids: set[int] | None = None) -> None:
+    chat_id = message.chat.id
+    is_admin = chat_id in admin_ids
     commands = PUBLIC_COMMANDS + (ADMIN_COMMANDS if is_admin else [])
+    if is_admin or chat_id in (administration_ids or set()):
+        commands = commands + [REPORT_COMMAND]
     lines = [f"/{item.command} — {item.description}" for item in commands]
     if is_admin:
         lines.append("\nПример открытия по номеру — /request 1. Кнопка «Секретный код» доступна через /start.")
@@ -242,7 +254,7 @@ async def restricted_command(message: Message) -> None:
 
 @router.callback_query(
     F.data.startswith("request:") | F.data.startswith("adminview:") | F.data.startswith("report:")
-    | F.data.startswith("support:") | (F.data == CREATE_EVENT)
+    | F.data.startswith("support:") | F.data.startswith("event_info:") | (F.data == CREATE_EVENT)
 )
 async def restricted_action(callback: CallbackQuery) -> None:
     await callback.answer("Откройте карточку из своего служебного меню.", show_alert=True)
@@ -285,27 +297,33 @@ async def apply_again(callback: CallbackQuery, state: FSMContext, catalog: dict)
 
 
 @router.message(Application.theater)
-async def choose_show(message: Message, state: FSMContext, catalog: dict) -> None:
+async def choose_show(message: Message, state: FSMContext, catalog: dict, bot: Bot) -> None:
     catalog = current_catalog(catalog)
     theater = message.text
     if theater not in catalog:
         await message.answer("Выберите театр кнопкой под полем ввода.")
         return
     closed = closed_performances()
-    available = [
-        show for show, performances in catalog[theater].items()
-        if open_performances(performances, theater, show, closed)
-    ]
+    available = {
+        show: sessions for show, performances in catalog[theater].items()
+        if (sessions := open_performances(performances, theater, show, closed))
+    }
     if not available:
         await message.answer("У этого театра сейчас нет предстоящих сеансов. Выберите другой театр.")
         return
     await state.update_data(theater=theater)
     await state.set_state(Application.show)
+    displayed = set()
+    for event in event_details(theater):
+        show = event["show"]
+        if show not in displayed and event["performance"] in available.get(show, {}):
+            await send_event_card(bot, message.chat.id, event, show_time=False)
+            displayed.add(show)
     await message.answer("Выберите спектакль.", reply_markup=keyboard(*available, CANCEL))
 
 
 @router.message(Application.show)
-async def choose_performance(message: Message, state: FSMContext, catalog: dict) -> None:
+async def choose_performance(message: Message, state: FSMContext, catalog: dict, bot: Bot) -> None:
     theater = (await state.get_data())["theater"]
     shows = current_catalog(catalog).get(theater, {})
     show = message.text
@@ -318,6 +336,9 @@ async def choose_performance(message: Message, state: FSMContext, catalog: dict)
         return
     await state.update_data(show=show)
     await state.set_state(Application.performance)
+    for event in event_details(theater):
+        if event["show"] == show and event["performance"] in performances:
+            await send_event_card(bot, message.chat.id, event)
     await message.answer("Выберите сеанс.", reply_markup=keyboard(*performances, CANCEL))
 
 
@@ -376,7 +397,7 @@ async def choose_quantity(message: Message, state: FSMContext) -> None:
 
 
 @router.message(Application.quantity)
-async def ask_notes(message: Message, state: FSMContext) -> None:
+async def ask_attendees(message: Message, state: FSMContext) -> None:
     draft = await state.get_data()
     seance = draft["theater"], draft["show"], draft["performance"]
     category = draft["category"]
@@ -395,6 +416,30 @@ async def ask_notes(message: Message, state: FSMContext) -> None:
         await message.answer(f"Введите целое число от 1 до {maximum}.")
         return
     await state.update_data(quantity=quantity)
+    await state.set_state(Application.attendees)
+    await message.answer(
+        f"Укажите ФИО и учебную группу для каждого из {quantity} билетов. "
+        "Один человек на строку в формате «ФИО | группа».\n\n"
+        "Иванов Иван Иванович | Б01-101\n\n"
+        "После одобрения эти данные увидят админы и администрация.",
+        reply_markup=keyboard(CANCEL),
+    )
+
+
+@router.message(Application.attendees)
+async def ask_notes(message: Message, state: FSMContext) -> None:
+    quantity = (await state.get_data())["quantity"]
+    rows = [
+        tuple(" ".join(part.split()) for part in line.split("|"))
+        for line in (message.text or "").splitlines() if line.strip()
+    ]
+    if len(rows) != quantity or any(
+        len(row) != 2 or not (2 <= len(row[0].split()) and len(row[0]) <= 100 and 1 <= len(row[1]) <= 24)
+        for row in rows
+    ):
+        await message.answer(f"Нужно строк — {quantity}. В каждой укажите ФИО и группу через «|».")
+        return
+    await state.update_data(attendees=rows)
     await state.set_state(Application.notes)
     await message.answer(
         "Введите пожелания или нажмите «Без пожеланий».", reply_markup=keyboard(SKIP, CANCEL)
@@ -410,7 +455,8 @@ async def confirm_details(message: Message, state: FSMContext) -> None:
     draft = await state.update_data(notes="" if notes == SKIP else notes)
     await state.set_state(Application.confirmation)
     await message.answer(
-        f"Проверьте заявку\n\n{summary(draft)}", reply_markup=keyboard(CONFIRM, CANCEL)
+        f"Проверьте заявку\n\n{summary(draft)}\n\nПосетители и группы\n" + "\n".join(attendee_lines(draft)),
+        reply_markup=keyboard(CONFIRM, CANCEL),
     )
 
 
@@ -474,9 +520,12 @@ async def main() -> None:
             token = testing_token
         if not isinstance(token, str) or not token.strip():
             raise ValueError("Добавьте токен в config.local.json.")
-        admins = config.get("admin_ids", [])
-        if not isinstance(admins, list) or any(type(value) is not int or value <= 0 for value in admins):
-            raise ValueError("Поле admin_ids должно содержать список числовых Telegram ID.")
+        roles = {}
+        for field in ("admin_ids", "administration_ids"):
+            ids = config.get(field, [])
+            if not isinstance(ids, list) or any(type(value) is not int or value <= 0 for value in ids):
+                raise ValueError(f"Поле {field} должно содержать список числовых Telegram ID.")
+            roles[field] = set(ids)
         local_catalog = PROJECT / "catalog.local.json"
         demo_catalog = test_mode() or not local_catalog.exists()
         bot = Bot(token=token.strip())
@@ -496,7 +545,13 @@ async def main() -> None:
         for theater, shows in catalog.items()
         for show, performances in shows.items()
         for performance, session in performances.items()
-    ], demo_tickets=demo_catalog)
+    ], demo_tickets=demo_catalog, starts={
+        (theater, show, performance): int(event_time(session["starts_at"]).timestamp())
+        for theater, shows in catalog.items()
+        for show, performances in shows.items()
+        for performance, session in performances.items()
+        if isinstance(session, dict) and "starts_at" in session
+    })
     sync_inventory([
         (theater, show, performance, category, capacity)
         for theater, shows in catalog.items()
@@ -512,19 +567,23 @@ async def main() -> None:
         if isinstance(session, dict)
         for category, pair in session.get("prices", {}).items()
     })
-    dispatcher = Dispatcher(catalog=catalog, admin_ids=set(admins), demo_catalog=demo_catalog)
+    dispatcher = Dispatcher(catalog=catalog, demo_catalog=demo_catalog, **roles)
     dispatcher.startup.register(register_commands)
     dispatcher.include_router(admin_router)
+    dispatcher.include_router(report_router)
+    dispatcher.include_router(notifications_router)
     dispatcher.include_router(link_support_router)
     dispatcher.include_router(student_router)
     dispatcher.include_router(router)
     archive_task = asyncio.create_task(archive_loop())
+    notifications_task = asyncio.create_task(notification_loop(bot, **roles))
     try:
         await dispatcher.start_polling(bot, handle_as_tasks=False)
     finally:
         archive_task.cancel()
+        notifications_task.cancel()
         with suppress(asyncio.CancelledError):
-            await archive_task
+            await asyncio.gather(archive_task, notifications_task)
 
 
 if __name__ == "__main__":

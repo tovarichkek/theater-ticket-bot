@@ -1,3 +1,4 @@
+import json
 from urllib.parse import urlsplit
 
 from aiogram.exceptions import TelegramBadRequest
@@ -7,14 +8,13 @@ from catalog import category_name
 APPLY = "Подать заявку на билеты"
 MY_REQUESTS = "Мои заявки"
 MEMBERSHIP = "Профсоюз"
+SUBSCRIPTIONS = "Рассылки"
 SECRET_CODE = "Секретный код"
 CANCEL = "Отменить заполнение"
 REAPPLY = "apply_again"
 PAGE_SIZE = 8
 STATUS_LABELS = {
     "new": "ждёт обработки",
-    "awaiting_payment": "ожидает подтверждения оплаты",
-    "payment_expired": "срок оплаты истёк",
     "accepted": "принята",
     "rejected": "отклонена",
     "removed": "закрыта",
@@ -40,8 +40,13 @@ def keyboard(*labels: str) -> ReplyKeyboardMarkup:
     )
 
 
-MAIN_MENU = keyboard(APPLY, MY_REQUESTS, MEMBERSHIP)
-ADMIN_MENU = keyboard(APPLY, MY_REQUESTS, MEMBERSHIP, SECRET_CODE)
+MAIN_MENU = keyboard(APPLY, MY_REQUESTS, MEMBERSHIP, SUBSCRIPTIONS)
+ADMIN_MENU = keyboard(APPLY, MY_REQUESTS, MEMBERSHIP, SUBSCRIPTIONS, SECRET_CODE)
+
+
+def attendee_lines(request) -> list[str]:
+    attendees = request["attendees"] if "attendees" in request.keys() else json.loads(request["attendees_json"])
+    return [f"{name} · {group}" for name, group in attendees]
 
 
 def summary(draft) -> str:
@@ -64,16 +69,9 @@ def result_text(request) -> str:
             f"Заявка #{request['id']}\n\n{summary(request)}\n\n"
             f"Вашу заявку отклонили по следующей причине: {request['comment']}"
         )
-    if request["status"] == "awaiting_payment":
-        amount = ""
-        if "unit_price" in request.keys() and request["unit_price"] is not None:
-            amount = f"Сумма — {request['unit_price'] * request['quantity']} ₽.\n"
-        return (
-            f"Для заявки #{request['id']} забронированы билеты.\n\n"
-            f"{request['comment']}\n\n{amount}Ссылка на покупку\n{request['payment_link']}\n\n"
-            "Тестовый режим. Для имитации ответа платёжного сервиса нажмите кнопку ниже."
-        )
-    text = f"Заявка #{request['id']} {STATUS_LABELS[request['status']]}.\n\n{request['comment']}"
+    text = f"Заявка #{request['id']} одобрена.\n\n{summary(request)}"
+    if request["comment"]:
+        text += f"\n\n{request['comment']}"
     if request["link"]:
         return f"{text}\n\n{request['link']}"
     return text

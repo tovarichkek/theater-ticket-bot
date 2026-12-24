@@ -1,21 +1,24 @@
 import sqlite3
-from datetime import datetime
 from pathlib import PurePath
 from time import time
 
 from aiogram import F, Router
 from aiogram.filters import Command
+from aiogram.filters.callback_data import CallbackData
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
+from pydantic import Field
 
 from catalog import category_key
-from database import create_event, known_ticket_file
+from database import create_event, get_performance, known_ticket_file, update_event_info
+from event_info import event_time
 from ui import APPLY, CANCEL, MY_REQUESTS, keyboard
 
 CREATE_EVENT = "admin_create_event"
 CONFIRM_EVENT = "Создать сеанс"
 CONTINUE_UPLOAD = "Продолжить"
+SKIP_EVENT_INFO = "Пропустить"
 MAX_FILE_SIZE = 50 * 1024 * 1024
 router = Router()
 
@@ -23,11 +26,17 @@ router = Router()
 class EventDraft(StatesGroup):
     theater = State()
     show = State()
-    seance = State()
+    starts_at = State()
     end = State()
+    description = State()
+    photo = State()
     capacities = State()
     tickets = State()
     confirm = State()
+
+
+class EditEventInfo(CallbackData, prefix="event_info"):
+    number: int = Field(gt=0, lt=2**63)
 
 
 async def begin(message: Message, state: FSMContext) -> None:
@@ -48,17 +57,29 @@ async def create_from_menu(callback: CallbackQuery, state: FSMContext) -> None:
         await begin(callback.message, state)
 
 
+@router.callback_query(EditEventInfo.filter())
+async def edit_event_info(callback: CallbackQuery, callback_data: EditEventInfo, state: FSMContext) -> None:
+    event = get_performance(callback_data.number)
+    if event is None or event["closed_at"] is not None or (event["ends_at"] is not None and event["ends_at"] <= time()):
+        await callback.answer("Сеанс уже недоступен.", show_alert=True)
+        return
+    await callback.answer()
+    if isinstance(callback.message, Message):
+        await state.set_data({
+            "edit_number": event["id"], "description": event["description"], "photo_id": event["photo_id"],
+        })
+        await prompt_description(callback.message, state)
+
+
 plain_input = F.text & ~F.text.startswith("/") & (F.text != CANCEL)
 stage_prompts = {
     EventDraft.theater.state: ("theater", EventDraft.show, "Введите название спектакля."),
-    EventDraft.show.state: ("show", EventDraft.seance, "Введите дату и время начала для афиши, например «15 января 2027, 19:00»."),
-    EventDraft.seance.state: ("seance", EventDraft.end, "Введите дату и время окончания с часовым поясом, например 2027-01-15T22:00+03:00."),
+    EventDraft.show.state: ("show", EventDraft.starts_at, "Введите дату и время начала с часовым поясом, например 2027-01-15T19:00+03:00."),
 }
 
 
 @router.message(EventDraft.theater, plain_input)
 @router.message(EventDraft.show, plain_input)
-@router.message(EventDraft.seance, plain_input)
 async def record_label(message: Message, state: FSMContext) -> None:
     text = message.text.strip()
     if not 1 <= len(text) <= 100 or "\n" in text:
@@ -70,21 +91,80 @@ async def record_label(message: Message, state: FSMContext) -> None:
     await message.answer(prompt)
 
 
-@router.message(EventDraft.end, plain_input)
-async def record_end(message: Message, state: FSMContext) -> None:
+@router.message(EventDraft.starts_at, plain_input)
+async def record_start(message: Message, state: FSMContext) -> None:
     try:
-        end = datetime.fromisoformat(message.text.strip())
-        if end.utcoffset() is None or end.timestamp() <= time():
+        start = event_time(message.text.strip())
+        if start.timestamp() <= time():
             raise ValueError
     except (ValueError, OSError, OverflowError):
-        await message.answer("Укажите будущее время окончания с часовым поясом, например 2027-01-15T22:00+03:00.")
+        await message.answer("Укажите будущее время начала с часовым поясом, например 2027-01-15T19:00+03:00.")
+        return
+    await state.update_data(starts_at=int(start.timestamp()), seance=start.strftime("%d.%m.%Y, %H:%M МСК"))
+    await state.set_state(EventDraft.end)
+    await message.answer("Введите время окончания с часовым поясом, например 2027-01-15T22:00+03:00.")
+
+
+@router.message(EventDraft.end, plain_input)
+async def record_end(message: Message, state: FSMContext) -> None:
+    draft = await state.get_data()
+    try:
+        end = event_time(message.text.strip())
+        if end.timestamp() <= max(time(), draft["starts_at"]):
+            raise ValueError
+    except (ValueError, OSError, OverflowError):
+        await message.answer("Окончание должно быть позже начала. Укажите время с часовым поясом.")
         return
     await state.update_data(ends_at=int(end.timestamp()), end_label=end.isoformat(timespec="minutes"))
+    await prompt_description(message, state)
+
+
+async def prompt_description(message: Message, state: FSMContext) -> None:
+    await state.set_state(EventDraft.description)
+    await message.answer(
+        "Введите описание спектакля для афиши или нажмите «Пропустить». При редактировании пропуск сохраняет описание.",
+        reply_markup=keyboard(SKIP_EVENT_INFO, CANCEL),
+    )
+
+
+@router.message(EventDraft.description, plain_input)
+async def record_description(message: Message, state: FSMContext) -> None:
+    description = message.text.strip()
+    if not description or len(description.encode("utf-16-le")) > 1000:
+        await message.answer("Введите описание до 500 символов или нажмите «Пропустить».")
+        return
+    if description != SKIP_EVENT_INFO:
+        await state.update_data(description=description)
+    await state.set_state(EventDraft.photo)
+    await message.answer(
+        "Пришлите фото для афиши или нажмите «Пропустить». При редактировании пропуск сохраняет фото.",
+        reply_markup=keyboard(SKIP_EVENT_INFO, CANCEL),
+    )
+
+
+@router.message(EventDraft.photo, F.photo | (F.text == SKIP_EVENT_INFO))
+async def record_photo(message: Message, state: FSMContext) -> None:
+    if message.photo:
+        await state.update_data(photo_id=message.photo[-1].file_id)
+    draft = await state.get_data()
+    if "edit_number" in draft:
+        saved = update_event_info(draft["edit_number"], draft.get("description"), draft.get("photo_id"))
+        await state.clear()
+        await message.answer(
+            "Фото и описание сохранены. Откройте /events." if saved else "Сеанс уже недоступен.",
+            reply_markup=keyboard(APPLY, MY_REQUESTS),
+        )
+        return
     await state.set_state(EventDraft.capacities)
     await message.answer(
         "Укажите категорию, запас, цену для члена и цену для остальных в рублях. Каждая категория с новой строки.\n\n"
         "Партер | 12 | 1500 | 2000\nБалкон | 8 | 900 | 1200"
     )
+
+
+@router.message(EventDraft.photo, F.document | plain_input)
+async def request_photo(message: Message) -> None:
+    await message.answer("Пришлите изображение как фото или нажмите «Пропустить».")
 
 
 def parse_capacities(text: str) -> tuple[dict[str, int], dict[str, tuple[int, int]]]:
@@ -187,14 +267,15 @@ async def next_ticket_category(message: Message, state: FSMContext) -> None:
 @router.message(EventDraft.confirm, F.text == CONFIRM_EVENT)
 async def confirm_event(message: Message, state: FSMContext) -> None:
     draft = await state.get_data()
-    if draft["ends_at"] <= int(time()):
-        await state.set_state(EventDraft.end)
-        await message.answer("Время окончания уже прошло. Введите будущую дату.", reply_markup=keyboard(CANCEL))
+    if draft["starts_at"] <= int(time()):
+        await state.clear()
+        await message.answer("Время начала уже прошло. Создайте новый сеанс через /newevent.")
         return
     try:
         result = create_event(
             draft["theater"], draft["show"], draft["seance"], draft["ends_at"], draft["capacities"],
             message.from_user.id, files=draft["files"], prices=draft["prices"],
+            starts_at=draft["starts_at"], description=draft.get("description"), photo_id=draft.get("photo_id"),
         )
     except sqlite3.IntegrityError:
         await state.clear()

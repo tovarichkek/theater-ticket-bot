@@ -15,7 +15,7 @@ cd theater-ticket-bot
 
 ## 2. Подготовить настройки
 
-**Для чистого запуска** создайте конфигурацию прямо на VPS. Впишите токен в `bot_token` и Telegram ID активистов в `admin_ids`.
+**Для чистого запуска** создайте конфигурацию на VPS. Впишите токен в `bot_token`, Telegram ID активистов в `admin_ids`, а получателей отчёта от администрации — в `administration_ids`.
 
 ```bash
 install -m 600 config.example.json "$HOME/config.local.json"
@@ -32,6 +32,8 @@ scp $theaterBackup "${theaterVps}:~/theater-backup.zip"
 ```
 
 Если используете `catalog.local.json`, скопируйте его так же. Для переноса загруженных билетов используйте конфигурацию того же аккаунта Telegram-бота. Сохраните оригиналы файлов отдельно.
+
+Для действующего бота добавьте `administration_ids` в `/opt/theater-ticket-bot/config.local.json` и перезапустите службу. Каждый новый получатель должен открыть чат с ботом и отправить `/start`.
 
 ## 3. Запустить на VPS
 

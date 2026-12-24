@@ -1,18 +1,14 @@
-import sqlite3
-from time import time
-
 from aiogram import Bot, F, Router
-from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, StateFilter
 from aiogram.filters.callback_data import CallbackData
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from pydantic import Field
 
 from archive import archive_lock
-from database import cancel_request, confirm_demo_payment, get_request, is_current_approval, student_requests
+from database import cancel_request, get_request, is_current_approval, student_requests
 from support_store import can_replace_link, latest_cases
 from tickets import deliver_tickets, order_tickets
-from ui import MY_REQUESTS, PAGE_SIZE, REAPPLY, STATUS_LABELS, page_markup, page_title, result_text, summary, update_card
+from ui import MY_REQUESTS, PAGE_SIZE, STATUS_LABELS, attendee_lines, page_markup, page_title, summary, update_card
 
 router = Router()
 router.message.filter(F.chat.type == "private")
@@ -35,15 +31,6 @@ def approval_shortcut() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[button("Мои одобренные заявки", "approved_notice")]])
 
 
-def demo_payment_button(number: int) -> InlineKeyboardButton:
-    return button("Сервис подтвердил оплату (демо)", "demo_payment", number)
-
-
-def demo_payment_markup(number: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [demo_payment_button(number)],
-        [button("Проблема со ссылкой", "link_issue", number)],
-    ])
 
 
 def application_list(chat_id: int, index: int, view: str = "list"):
@@ -116,18 +103,15 @@ async def open_request(callback: CallbackQuery, callback_data: StudentView) -> N
     else:
         status = request["status"]
         text = f"Заявка #{request['id']} {STATUS_LABELS[status]}.\n\n{summary(request)}"
+        visitors = attendee_lines(request)
+        if visitors:
+            text += "\n\nПосетители и группы\n" + "\n".join(visitors)
         if status == "new":
             rows.insert(0, [button("Отозвать заявку", "cancel", request["id"])])
-        elif status == "awaiting_payment" and request["payment_expires_at"] > int(time()):
-            text += f"\n\n{result_text(request)}"
-            rows.insert(0, [demo_payment_button(request["id"])])
-        elif status in {"payment_expired", "awaiting_payment"}:
-            text = f"Срок брони по заявке #{request['id']} истёк. Можно подать новую заявку."
-            rows.insert(0, [InlineKeyboardButton(text="Подать новую заявку", callback_data=REAPPLY)])
-        elif request["comment"]:
+        if request["comment"]:
             text += f"\n\nКомментарий к заявке\n{request['comment']}"
-            if request["link"]:
-                text += f"\n{request['link']}"
+        if request["link"]:
+            text += f"\n{request['link']}"
         if can_replace_link(request):
             rows.insert(-1, [button("Проблема со ссылкой", "link_issue", request["id"])])
         if status != "cancelled":
@@ -144,36 +128,8 @@ async def open_request(callback: CallbackQuery, callback_data: StudentView) -> N
 
 
 @router.callback_query(StudentView.filter(F.view == "demo_payment"))
-async def mark_demo_payment(callback: CallbackQuery, callback_data: StudentView, bot: Bot) -> None:
-    number = callback_data.number
-    async with archive_lock:
-        try:
-            result = confirm_demo_payment(number, callback.from_user.id)
-        except sqlite3.IntegrityError:
-            await callback.answer("Не удалось подтвердить комплект билетов. Откройте «Вопрос по заявке» и опишите проблему.",
-                                  show_alert=True)
-            return
-        if result != "confirmed":
-            messages = {
-                "confirmed_before": "Оплата уже подтверждена. Заявка есть в «Моих одобренных заявках».",
-                "expired": "Срок брони истёк. Можно подать новую заявку.",
-                "unavailable": "Оплата по этой заявке недоступна.",
-            }
-            await callback.answer(messages[result], show_alert=True)
-            return
-        try:
-            await callback.answer("Демо-оплата подтверждена.")
-            if isinstance(callback.message, Message):
-                await callback.message.answer(
-                    f"Сервис подтвердил оплату (демо). Заявка #{number} одобрена.",
-                    reply_markup=approval_shortcut(),
-                )
-        except TelegramAPIError:
-            # The confirmed payment and tickets remain available from the request card.
-            pass
-        delivery = await deliver_tickets(bot, number, callback.from_user.id)
-    if delivery and isinstance(callback.message, Message):
-        await callback.message.answer(delivery)
+async def outdated_payment_button(callback: CallbackQuery) -> None:
+    await callback.answer("Откройте карточку заявки в разделе «Мои заявки».", show_alert=True)
 
 
 @router.callback_query(StudentView.filter(F.view == "tickets"))

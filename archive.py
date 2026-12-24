@@ -137,6 +137,7 @@ def clear_bot_data(database: Path = DATABASE, archive: Path = ARCHIVE) -> None:
         for table in (
             "ticket_files", "link_cases", "payments", "decisions", "requests",
             "performance_categories", "performances", "membership_profiles",
+            "notification_deliveries", "notification_preferences",
             "history.archived_requests", "history.archived_events",
         ):
             connection.execute(f"DELETE FROM {table}")

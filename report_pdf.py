@@ -3,7 +3,7 @@ from io import BytesIO
 from os import environ
 from pathlib import Path
 
-from report import report_counts, report_timestamp
+from report import report_attendees, report_counts, report_timestamp
 
 
 def fonts() -> tuple[Path, Path]:
@@ -18,7 +18,7 @@ def fonts() -> tuple[Path, Path]:
     raise FileNotFoundError("Нужен Arial или пакет fonts-dejavu-core.")
 
 
-def summary_pdf(events) -> bytes:
+def summary_pdf(events, applications) -> bytes:
     from reportlab.lib import colors
     from reportlab.lib.enums import TA_RIGHT
     from reportlab.lib.pagesizes import A4
@@ -80,7 +80,7 @@ def summary_pdf(events) -> bytes:
         output, pagesize=A4, leftMargin=44, rightMargin=44, topMargin=43,
         bottomMargin=54, title="Сводка по театральным билетам",
     )
-    document.build([
+    contents = [
         paragraph("Сводка по театральным билетам", title),
         Spacer(1, 8),
         paragraph("Актуальные одобренные заявки", subtitle),
@@ -88,5 +88,16 @@ def summary_pdf(events) -> bytes:
         paragraph(f"Сеансов: {count}   /   Билетов: {tickets}\nСформировано {report_timestamp()}", subtitle),
         Spacer(1, 15),
         table,
-    ], onFirstPage=footer, onLaterPages=footer)
+        Spacer(1, 16),
+        paragraph("Посетители по заявкам", subtitle),
+    ]
+    for application in applications:
+        heading, *visitors = report_attendees(application)
+        contents.extend((
+            Spacer(1, 9),
+            paragraph(f"{application['theater']} · {application['show']} · {application['performance']}", cell),
+            paragraph(heading, cell),
+            paragraph("\n".join(visitors), cell),
+        ))
+    document.build(contents, onFirstPage=footer, onLaterPages=footer)
     return output.getvalue()
