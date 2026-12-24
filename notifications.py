@@ -7,15 +7,16 @@ from pathlib import Path
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
-from aiogram.filters import Command
 from aiogram.filters.callback_data import CallbackData
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import CallbackQuery, Message, ReplyKeyboardMarkup
 
 from archive import archive_lock
 from database import DATABASE, approved_report_rows, get_performance
 from event_info import MOSCOW, send_event_card
 from report import report_messages, session_totals
-from ui import SUBSCRIPTIONS, update_card
+from ui import ADMIN_MENU, MAIN_MENU, SUBSCRIPTIONS, keyboard
 
 LABELS = {
     "reminders": "Напоминания о спектаклях",
@@ -23,7 +24,8 @@ LABELS = {
     "admin_digest": "Сводка и отчёт для админов",
     "administration_report": "Ежедневный отчёт для администрации",
 }
-MENU_TEXT = "Рассылки\n\nНажмите на пункт, чтобы включить или отключить его."
+MENU_TEXT = "Рассылки\n\nНажмите кнопку внизу экрана, чтобы включить или отключить рассылку."
+BACK_TO_MENU = "Вернуться в главное меню"
 router = Router()
 router.message.filter(F.chat.type == "private")
 router.callback_query.filter(F.message.chat.type == "private")
@@ -32,6 +34,21 @@ router.callback_query.filter(F.message.chat.type == "private")
 class Subscription(CallbackData, prefix="subscription"):
     kind: str
     enabled: bool
+
+
+class SubscriptionMenu(StatesGroup):
+    settings = State()
+
+
+def subscription_button(kind: str, enabled: bool) -> str:
+    status = "Вкл." if enabled else "Выкл."
+    return f"{LABELS[kind]} · {status}"
+
+
+PREFERENCE_ACTIONS = {
+    subscription_button(kind, enabled): (kind, not enabled)
+    for kind in LABELS for enabled in (True, False)
+}
 
 
 def subscribe_chat(chat_id: int, path: Path = DATABASE) -> None:
@@ -52,18 +69,12 @@ def delivery_kind(kind: str) -> str:
     return "daily_report" if kind in {"admin_digest", "administration_report"} else kind
 
 
-def preferences_markup(chat_id: int, available: list[str], path: Path = DATABASE) -> InlineKeyboardMarkup:
+def preferences_markup(chat_id: int, available: list[str], path: Path = DATABASE) -> ReplyKeyboardMarkup:
     with closing(sqlite3.connect(path)) as connection:
         connection.row_factory = sqlite3.Row
         row = connection.execute("SELECT * FROM notification_preferences WHERE chat_id = ?", (chat_id,)).fetchone()
-    buttons = []
-    for kind in available:
-        enabled = row is None or bool(row[kind])
-        label = "Вкл." if enabled else "Выкл."
-        buttons.append([InlineKeyboardButton(
-            text=f"{LABELS[kind]} · {label}", callback_data=Subscription(kind=kind, enabled=not enabled).pack(),
-        )])
-    return InlineKeyboardMarkup(inline_keyboard=buttons)
+    buttons = [subscription_button(kind, row is None or bool(row[kind])) for kind in available]
+    return keyboard(*buttons, BACK_TO_MENU)
 
 
 def set_subscription(chat_id: int, kind: str, enabled: bool, path: Path = DATABASE) -> None:
@@ -76,20 +87,43 @@ def set_subscription(chat_id: int, kind: str, enabled: bool, path: Path = DATABA
         """, (chat_id, enabled))
 
 
-@router.message(Command("subscriptions"))
 @router.message(F.text == SUBSCRIPTIONS)
 async def open_preferences(
-    message: Message, admin_ids: set[int], administration_ids: set[int] | None = None,
+    message: Message, state: FSMContext, admin_ids: set[int], administration_ids: set[int] | None = None,
 ) -> None:
     chat_id = message.chat.id
     subscribe_chat(chat_id)
     available = topics(chat_id, admin_ids, administration_ids or set())
+    await state.clear()
+    await state.set_state(SubscriptionMenu.settings)
     await message.answer(MENU_TEXT, reply_markup=preferences_markup(chat_id, available))
 
 
+@router.message(SubscriptionMenu.settings, F.text.in_(PREFERENCE_ACTIONS.keys()))
+async def toggle_preference(
+    message: Message, admin_ids: set[int], administration_ids: set[int] | None = None,
+) -> None:
+    chat_id = message.chat.id
+    kind, enabled = PREFERENCE_ACTIONS[message.text]
+    available = topics(chat_id, admin_ids, administration_ids or set())
+    if kind not in available:
+        await message.answer("Эта подписка недоступна.", reply_markup=preferences_markup(chat_id, available))
+        return
+    set_subscription(chat_id, kind, enabled)
+    await message.answer(subscription_button(kind, enabled), reply_markup=preferences_markup(chat_id, available))
+
+
+@router.message(SubscriptionMenu.settings, F.text == BACK_TO_MENU)
+async def return_to_menu(message: Message, state: FSMContext, admin_ids: set[int]) -> None:
+    await state.clear()
+    menu = ADMIN_MENU if message.chat.id in admin_ids else MAIN_MENU
+    await message.answer("Главное меню.", reply_markup=menu)
+
+
 @router.callback_query(Subscription.filter())
-async def change_subscription(
-    callback: CallbackQuery, callback_data: Subscription, admin_ids: set[int], administration_ids: set[int] | None = None,
+async def change_from_old_button(
+    callback: CallbackQuery, callback_data: Subscription, state: FSMContext,
+    admin_ids: set[int], administration_ids: set[int] | None = None,
 ) -> None:
     chat_id = callback.from_user.id
     available = topics(chat_id, admin_ids, administration_ids or set())
@@ -97,7 +131,9 @@ async def change_subscription(
         await callback.answer("Эта подписка недоступна.", show_alert=True)
         return
     set_subscription(chat_id, callback_data.kind, callback_data.enabled)
-    await update_card(callback, MENU_TEXT, preferences_markup(chat_id, available))
+    await callback.answer(subscription_button(callback_data.kind, callback_data.enabled))
+    if isinstance(callback.message, Message):
+        await open_preferences(callback.message, state, admin_ids, administration_ids)
 
 
 def scheduled_jobs(

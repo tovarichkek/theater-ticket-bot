@@ -42,11 +42,9 @@ PUBLIC_COMMANDS = [
     BotCommand(command="help", description="Показать список команд"),
     BotCommand(command="my", description="Посмотреть свои заявки"),
     BotCommand(command="membership", description="Указать или посмотреть статус в профсоюзе"),
-    BotCommand(command="subscriptions", description="Настроить рассылки"),
     BotCommand(command="myapproved", description="Посмотреть свои одобренные заявки"),
     BotCommand(command="link", description="Сообщить о проблеме со ссылкой"),
     BotCommand(command="ask", description="Задать вопрос по заявке"),
-    BotCommand(command="myid", description="Показать ваш Telegram ID"),
     BotCommand(command="cancel", description="Отменить текущее действие"),
 ]
 ADMIN_COMMANDS = [
@@ -227,12 +225,6 @@ async def set_membership(callback: CallbackQuery) -> None:
         await callback.message.answer(f"Ваш статус — {membership_label(status)}.", reply_markup=MAIN_MENU)
 
 
-@router.message(Command("myid"))
-async def my_id(message: Message) -> None:
-    if message.from_user:
-        await message.answer(f"Ваш Telegram ID — {message.from_user.id}")
-
-
 @router.message(Command("help"))
 async def help_commands(message: Message, admin_ids: set[int], administration_ids: set[int] | None = None) -> None:
     chat_id = message.chat.id
@@ -241,6 +233,7 @@ async def help_commands(message: Message, admin_ids: set[int], administration_id
     if is_admin or chat_id in (administration_ids or set()):
         commands = commands + [REPORT_COMMAND]
     lines = [f"/{item.command} — {item.description}" for item in commands]
+    lines.append("\nДля настройки рассылок нажмите «Рассылки» в нижнем меню /start.")
     if is_admin:
         lines.append("\nПример открытия по номеру — /request 1. Кнопка «Секретный код» доступна через /start.")
     lines.append("\nПо всем техническим проблемам и предложениям по сотрудничеству пишите https://t.me/tovarich_kek")
