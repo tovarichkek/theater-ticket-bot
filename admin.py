@@ -389,8 +389,13 @@ async def record_comment(message: Message, state: FSMContext) -> None:
     if draft["action"] == "contact":
         preview = contact_message(draft["number"], comment)
     else:
+        request = get_request(draft["number"])
+        if request is None or request["status"] != "new":
+            await state.clear()
+            await message.answer("Заявка уже обработана или недоступна.", reply_markup=keyboard(APPLY, MY_REQUESTS))
+            return
         status = "awaiting_payment" if draft["action"] == "accepted" else "rejected"
-        preview = result_text({"id": draft["number"], "status": status, "link": None, **draft})
+        preview = result_text({**dict(request), **draft, "status": status})
     await message.answer(
         f"Проверьте сообщение перед отправкой\n\n{preview}",
         reply_markup=keyboard(CONFIRM_DECISION, CANCEL),

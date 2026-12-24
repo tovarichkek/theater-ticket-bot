@@ -125,7 +125,7 @@ async def open_request(callback: CallbackQuery, callback_data: StudentView) -> N
             text = f"Срок брони по заявке #{request['id']} истёк. Можно подать новую заявку."
             rows.insert(0, [InlineKeyboardButton(text="Подать новую заявку", callback_data=REAPPLY)])
         elif request["comment"]:
-            text += f"\n\nСообщение активиста\n{request['comment']}"
+            text += f"\n\nКомментарий к заявке\n{request['comment']}"
             if request["link"]:
                 text += f"\n{request['link']}"
         if can_replace_link(request):
@@ -150,7 +150,7 @@ async def mark_demo_payment(callback: CallbackQuery, callback_data: StudentView,
         try:
             result = confirm_demo_payment(number, callback.from_user.id)
         except sqlite3.IntegrityError:
-            await callback.answer("Не удалось подтвердить комплект билетов. Напишите активисту через «Вопрос по заявке».",
+            await callback.answer("Не удалось подтвердить комплект билетов. Откройте «Вопрос по заявке» и опишите проблему.",
                                   show_alert=True)
             return
         if result != "confirmed":

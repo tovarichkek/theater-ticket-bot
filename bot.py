@@ -237,7 +237,7 @@ async def help_commands(message: Message, admin_ids: set[int]) -> None:
 
 @router.message(Command("queue", "request", "approved", "events", "newevent", "support", "report"))
 async def restricted_command(message: Message) -> None:
-    await message.answer("Очередь и карточки заявок доступны активистам.")
+    await message.answer("Недостаточно прав для этой команды.")
 
 
 @router.callback_query(

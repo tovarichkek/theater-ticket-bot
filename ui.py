@@ -55,7 +55,10 @@ def summary(draft) -> str:
 
 def result_text(request) -> str:
     if request["status"] == "rejected":
-        return f"Вашу заявку отклонили по следующей причине: {request['comment']}"
+        return (
+            f"Заявка #{request['id']}\n\n{summary(request)}\n\n"
+            f"Вашу заявку отклонили по следующей причине: {request['comment']}"
+        )
     if request["status"] == "awaiting_payment":
         amount = ""
         if "unit_price" in request.keys() and request["unit_price"] is not None:

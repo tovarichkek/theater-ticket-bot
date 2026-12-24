@@ -65,7 +65,7 @@ async def begin_issue(message: Message, state: FSMContext, number: int, chat_id:
             reply_markup=keyboard(LINK_BROKEN, LINK_REPLACEMENT, DESCRIBE_ISSUE, CANCEL),
         )
     else:
-        await message.answer(f"Напишите вопрос по заявке #{number}. Активист ответит здесь.",
+        await message.answer(f"Напишите вопрос по заявке #{number}. Вам ответят здесь.",
                              reply_markup=keyboard(CANCEL))
 
 
@@ -116,7 +116,7 @@ async def submit_issue(message: Message, state: FSMContext) -> None:
     else:
         case_number, created = result
         response = (
-            f"Активисту передано обращение #{case_number} по заявке #{number}."
+            f"Обращение #{case_number} по заявке #{number} принято. Вам ответят здесь."
             if created else f"Обращение #{case_number} уже ждёт ответа."
         )
     await message.answer(response, reply_markup=keyboard(APPLY, MY_REQUESTS))
