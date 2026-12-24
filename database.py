@@ -546,16 +546,18 @@ def closed_performances(path: Path = DATABASE) -> set[tuple[str, str, str]]:
 def event_theaters(index: int, limit: int, path: Path = DATABASE):
     return _page("""
         SELECT MIN(id) AS id, theater FROM performances
-        WHERE closed_at IS NULL GROUP BY theater ORDER BY theater
-    """, (), index, limit, path)
+        WHERE closed_at IS NULL AND (ends_at IS NULL OR ends_at > ?)
+        GROUP BY theater ORDER BY theater
+    """, (int(time()),), index, limit, path)
 
 
 def events(theater_id: int, index: int, limit: int, path: Path = DATABASE):
     return _page("""
         SELECT * FROM performances
-        WHERE closed_at IS NULL AND theater = (SELECT theater FROM performances WHERE id = ?)
+        WHERE closed_at IS NULL AND (ends_at IS NULL OR ends_at > ?)
+          AND theater = (SELECT theater FROM performances WHERE id = ?)
         ORDER BY ends_at IS NULL, ends_at, show, performance
-    """, (theater_id,), index, limit, path)
+    """, (int(time()), theater_id), index, limit, path)
 
 
 APPROVED_PERFORMANCES = """

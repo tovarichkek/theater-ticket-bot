@@ -321,7 +321,7 @@ async def export_approved(callback: CallbackQuery, callback_data: AdminView) -> 
 async def event_card(callback: CallbackQuery, callback_data: AdminView) -> None:
     number = callback_data.number
     event = get_performance(number)
-    if event is None or event["closed_at"] is not None:
+    if event is None or event["closed_at"] is not None or (event["ends_at"] is not None and event["ends_at"] <= time()):
         await callback.answer("Сеанс уже закрыт или недоступен.", show_alert=True)
         return
     text = f"{event['theater']}\n{event['show']} · {event['performance']}\nЗаписей для архива — {event['request_count']}."

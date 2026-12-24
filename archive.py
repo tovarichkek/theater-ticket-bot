@@ -94,35 +94,39 @@ def archive_expired(
     now = int(time()) if now is None else now
     with archive_transaction(database, archive) as connection:
         prepare_history(connection)
-        rows = connection.execute("""
-            SELECT requests.*, performances.ends_at
-            FROM requests JOIN performances USING (theater, show, performance)
-            WHERE requests.status = 'accepted' AND performances.ends_at <= ?
-            ORDER BY requests.id
+        events = connection.execute("""
+            UPDATE performances SET closed_at = ends_at, closed_by = NULL
+            WHERE closed_at IS NULL AND ends_at <= ?
+            RETURNING *
         """, (now,)).fetchall()
-        return move_requests(connection, rows, "completed")
+        return sum(archive_event(connection, event, "completed") for event in events)
+
+
+def archive_event(connection: sqlite3.Connection, event: sqlite3.Row, reason: str) -> int:
+    connection.execute("""
+        INSERT INTO history.archived_events (id, event_json) VALUES (?, ?)
+    """, (event["id"], json.dumps(dict(event), ensure_ascii=False)))
+    rows = connection.execute("""
+        SELECT requests.*, performances.ends_at
+        FROM requests JOIN performances USING (theater, show, performance)
+        WHERE performances.id = ?
+        ORDER BY requests.id
+    """, (event["id"],)).fetchall()
+    return move_requests(connection, rows, reason)
 
 
 def close_event(number: int, admin_id: int, database: Path = DATABASE, archive: Path = ARCHIVE) -> int | None:
     with archive_transaction(database, archive) as connection:
+        now = int(time())
         event = connection.execute("""
             UPDATE performances SET closed_at = ?, closed_by = ?
-            WHERE id = ? AND closed_at IS NULL
+            WHERE id = ? AND closed_at IS NULL AND (ends_at IS NULL OR ends_at > ?)
             RETURNING *
-        """, (int(time()), admin_id, number)).fetchone()
+        """, (now, admin_id, number, now)).fetchone()
         if event is None:
             return None
         prepare_history(connection)
-        connection.execute("""
-            INSERT INTO history.archived_events (id, event_json) VALUES (?, ?)
-        """, (number, json.dumps(dict(event), ensure_ascii=False)))
-        rows = connection.execute("""
-            SELECT requests.*, performances.ends_at
-            FROM requests JOIN performances USING (theater, show, performance)
-            WHERE performances.id = ?
-            ORDER BY requests.id
-        """, (number,)).fetchall()
-        return move_requests(connection, rows, "event_closed")
+        return archive_event(connection, event, "event_closed")
 
 
 def clear_bot_data(database: Path = DATABASE, archive: Path = ARCHIVE) -> None:

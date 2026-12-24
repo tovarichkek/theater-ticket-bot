@@ -1,4 +1,5 @@
 import sqlite3
+from datetime import datetime
 from pathlib import PurePath
 from time import time
 
@@ -12,7 +13,7 @@ from pydantic import Field
 
 from catalog import category_key
 from database import create_event, get_performance, known_ticket_file, update_event_info
-from event_info import event_time
+from event_info import MOSCOW, event_time
 from ui import ADMIN_MENU, CANCEL, keyboard
 
 CREATE_EVENT = "admin_create_event"
@@ -20,14 +21,20 @@ CONFIRM_EVENT = "Создать сеанс"
 CONTINUE_UPLOAD = "Продолжить"
 SKIP_EVENT_INFO = "Пропустить"
 MAX_FILE_SIZE = 50 * 1024 * 1024
+EVENT_TIME_ENTRY = "%d.%m.%Y %H:%M"
+EVENT_TIME_LABEL = "%d.%m.%Y, %H:%M МСК"
+TIMES_PROMPT = (
+    "Пришлите начало и окончание спектакля одним сообщением.\n"
+    "Первая строка — начало, вторая — окончание. Время по Москве.\n\n"
+    "Пример\n15.01.2027 19:00\n15.01.2027 22:00"
+)
 router = Router()
 
 
 class EventDraft(StatesGroup):
     theater = State()
     show = State()
-    starts_at = State()
-    end = State()
+    times = State()
     description = State()
     photo = State()
     capacities = State()
@@ -74,7 +81,7 @@ async def edit_event_info(callback: CallbackQuery, callback_data: EditEventInfo,
 plain_input = F.text & ~F.text.startswith("/") & (F.text != CANCEL)
 stage_prompts = {
     EventDraft.theater.state: ("theater", EventDraft.show, "Введите название спектакля."),
-    EventDraft.show.state: ("show", EventDraft.starts_at, "Введите дату и время начала с часовым поясом, например 2027-01-15T19:00+03:00."),
+    EventDraft.show.state: ("show", EventDraft.times, TIMES_PROMPT),
 }
 
 
@@ -91,31 +98,28 @@ async def record_label(message: Message, state: FSMContext) -> None:
     await message.answer(prompt)
 
 
-@router.message(EventDraft.starts_at, plain_input)
-async def record_start(message: Message, state: FSMContext) -> None:
+def entered_event_time(text: str) -> datetime:
     try:
-        start = event_time(message.text.strip())
-        if start.timestamp() <= time():
-            raise ValueError
-    except (ValueError, OSError, OverflowError):
-        await message.answer("Укажите будущее время начала с часовым поясом, например 2027-01-15T19:00+03:00.")
-        return
-    await state.update_data(starts_at=int(start.timestamp()), seance=start.strftime("%d.%m.%Y, %H:%M МСК"))
-    await state.set_state(EventDraft.end)
-    await message.answer("Введите время окончания с часовым поясом, например 2027-01-15T22:00+03:00.")
+        return datetime.strptime(text, EVENT_TIME_ENTRY).replace(tzinfo=MOSCOW)
+    except ValueError:
+        return event_time(text)
 
 
-@router.message(EventDraft.end, plain_input)
-async def record_end(message: Message, state: FSMContext) -> None:
-    draft = await state.get_data()
+@router.message(EventDraft.times, plain_input)
+async def record_times(message: Message, state: FSMContext) -> None:
     try:
-        end = event_time(message.text.strip())
-        if end.timestamp() <= max(time(), draft["starts_at"]):
-            raise ValueError
+        start_line, end_line = (line.strip() for line in message.text.splitlines() if line.strip())
+        start, end = entered_event_time(start_line), entered_event_time(end_line)
+        starts_at, ends_at = int(start.timestamp()), int(end.timestamp())
     except (ValueError, OSError, OverflowError):
-        await message.answer("Окончание должно быть позже начала. Укажите время с часовым поясом.")
+        await message.answer(TIMES_PROMPT)
         return
-    await state.update_data(ends_at=int(end.timestamp()), end_label=end.isoformat(timespec="minutes"))
+    if starts_at <= time() or ends_at <= starts_at:
+        await message.answer("Начало должно быть в будущем, а окончание — позже начала.\n\n" + TIMES_PROMPT)
+        return
+    await state.update_data(
+        starts_at=starts_at, ends_at=ends_at, seance=start.strftime(EVENT_TIME_LABEL), end_label=end.strftime(EVENT_TIME_LABEL),
+    )
     await prompt_description(message, state)
 
 
