@@ -11,7 +11,7 @@ from aiogram.exceptions import (
     TelegramNotFound,
     TelegramRetryAfter,
 )
-from aiogram.filters import BaseFilter, Command, CommandObject, StateFilter
+from aiogram.filters import Command, CommandObject, StateFilter
 from aiogram.filters.callback_data import CallbackData
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -30,12 +30,13 @@ from database import (
 )
 from event_creation import CREATE_EVENT, EditEventInfo, router as event_creation_router
 from report import approved_csv, category_summary
+from roles import HasRole, Role
 from student import approval_shortcut, tariff_choice
 from support import admin_router as support_router
 from tariffs import has_tariffs, requested_discounts, requested_total, saved_tariff_review, tariff_total
 from tickets import deliver_tickets
 from ui import (
-    ADMIN_MENU, APPLY, CANCEL, MY_REQUESTS, PAGE_SIZE, REAPPLY, SECRET_CODE, STATUS_LABELS, VIEW_QUEUE, keyboard, page_markup,
+    ADMIN_MENU, CANCEL, PAGE_SIZE, REAPPLY, SECRET_CODE, STATUS_LABELS, VIEW_QUEUE, keyboard, page_markup,
     attendee_lines, attendee_tariff_lines, page_title, result_text, summary, tariff_offer_text, update_card,
 )
 
@@ -54,14 +55,9 @@ DELIVERY_LABELS = {
 }
 
 
-class IsAdmin(BaseFilter):
-    async def __call__(self, event: Message | CallbackQuery, admin_ids: set[int]) -> bool:
-        return event.from_user is not None and event.from_user.id in admin_ids
-
-
 router = Router()
-router.message.filter(F.chat.type == "private", IsAdmin())
-router.callback_query.filter(F.message.chat.type == "private", IsAdmin())
+router.message.filter(F.chat.type == "private", HasRole(Role.ADMIN))
+router.callback_query.filter(F.message.chat.type == "private", HasRole(Role.ADMIN))
 router.include_router(event_creation_router)
 router.include_router(support_router)
 
@@ -145,7 +141,7 @@ def read_number(raw: str, allow_zero: bool = False) -> int:
     return number
 
 
-async def show_request(message: Message, number: int) -> None:
+async def show_request(message: Message, number: int, staff_ids: set[int]) -> None:
     request = get_request(number)
     if request is None:
         await message.answer(f"Заявка #{number} не найдена.")
@@ -160,6 +156,9 @@ async def show_request(message: Message, number: int) -> None:
         visitors = attendee_tariff_lines(request) if has_tariffs(request) else attendee_lines(request)
         visitors = visitors or ["Данные не запрашивались."]
         text += "\n\nПосетители и группы\n" + "\n".join(visitors)
+    if request["chat_id"] in staff_ids:
+        await message.answer(text + "\n\nЗаявитель сейчас в служебной роли. Карточка доступна для просмотра.")
+        return
     buttons = []
     if status == "new":
         buttons = [[button(label, number, action)] for action, label in ACTION_LABELS.items()]
@@ -186,8 +185,8 @@ async def show_request(message: Message, number: int) -> None:
     await message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None)
 
 
-def queue_page(after: int, index: int):
-    rows, index, pages, total = new_requests(after, index, PAGE_SIZE)
+def queue_page(after: int, index: int, staff_ids: set[int]):
+    rows, index, pages, total = new_requests(after, index, PAGE_SIZE, staff_ids=staff_ids)
     if not rows:
         return "В очереди больше нет заявок.", None
     items = []
@@ -268,13 +267,13 @@ def events_page(view: str, number: int, index: int):
 
 @router.message(Command("queue"))
 @router.message(StateFilter(None), F.text == VIEW_QUEUE)
-async def queue(message: Message, command: CommandObject | None = None) -> None:
+async def queue(message: Message, staff_ids: set[int], command: CommandObject | None = None) -> None:
     try:
         after = read_number(command.args if command and command.args else "0", allow_zero=True)
     except ValueError:
         await message.answer("Введите /queue или /queue с номером последней заявки.")
         return
-    text, markup = queue_page(after, 0)
+    text, markup = queue_page(after, 0, staff_ids)
     await message.answer(text, reply_markup=markup)
 
 
@@ -293,10 +292,10 @@ async def list_events(message: Message) -> None:
 @router.callback_query(AdminView.filter(F.view.in_({
     "queue", "all", "theaters", "shows", "accepted", "event_report", "event_theaters", "events",
 })))
-async def change_page(callback: CallbackQuery, callback_data: AdminView) -> None:
+async def change_page(callback: CallbackQuery, callback_data: AdminView, staff_ids: set[int]) -> None:
     view, number, page = callback_data.view, callback_data.number, callback_data.page
     if view == "queue":
-        text, markup = queue_page(number, page)
+        text, markup = queue_page(number, page, staff_ids)
     elif view in {"event_theaters", "events"}:
         text, markup = events_page(view, number, page)
     else:
@@ -364,32 +363,32 @@ async def confirm_close_event(callback: CallbackQuery, callback_data: AdminView)
 
 
 @router.message(Command("request"))
-async def request_card(message: Message, command: CommandObject) -> None:
+async def request_card(message: Message, command: CommandObject, staff_ids: set[int]) -> None:
     try:
         number = read_number(command.args or "")
     except ValueError:
         await message.answer("Укажите номер заявки, например /request 1.")
         return
-    await show_request(message, number)
+    await show_request(message, number, staff_ids)
 
 
 @router.callback_query(RequestAction.filter(F.action == "open"))
-async def open_card(callback: CallbackQuery, callback_data: RequestAction) -> None:
+async def open_card(callback: CallbackQuery, callback_data: RequestAction, staff_ids: set[int]) -> None:
     await callback.answer()
     if isinstance(callback.message, Message):
-        await show_request(callback.message, callback_data.number)
+        await show_request(callback.message, callback_data.number, staff_ids)
 
 
 @router.callback_query(RequestAction.filter(F.action.in_(ACTION_LABELS)))
-async def start_review(callback: CallbackQuery, callback_data: RequestAction, state: FSMContext) -> None:
+async def start_review(callback: CallbackQuery, callback_data: RequestAction, state: FSMContext, staff_ids: set[int]) -> None:
     await callback.answer()
     if not isinstance(callback.message, Message):
         return
     number = callback_data.number
     request = get_request(number)
     action = callback_data.action
-    if not review_available(request, action):
-        await show_request(callback.message, number)
+    if not review_available(request, action) or request["chat_id"] in staff_ids:
+        await show_request(callback.message, number, staff_ids)
         return
     await state.set_data({"number": number, "action": action, "version": request["tariff_version"]})
     if action == "accepted" and has_tariffs(request) and saved_tariff_review(request) is None:
@@ -426,9 +425,10 @@ async def ask_review_comment(message: Message, state: FSMContext, number: int, a
 
 
 @router.callback_query(RequestAction.filter(F.action == "contact"))
-async def start_contact(callback: CallbackQuery, callback_data: RequestAction, state: FSMContext) -> None:
+async def start_contact(callback: CallbackQuery, callback_data: RequestAction, state: FSMContext, staff_ids: set[int]) -> None:
     number = callback_data.number
-    if not is_current_approval(get_request(number)):
+    request = get_request(number)
+    if not is_current_approval(request) or request["chat_id"] in staff_ids:
         await callback.answer("Связь доступна по актуальной одобренной заявке.", show_alert=True)
         return
     await callback.answer()
@@ -482,7 +482,7 @@ async def record_comment(message: Message, state: FSMContext) -> None:
         request = get_request(draft["number"])
         if not review_available(request, draft["action"]) or request["tariff_version"] != draft["version"]:
             await state.clear()
-            await message.answer("Заявка уже обработана или недоступна.", reply_markup=keyboard(APPLY, MY_REQUESTS))
+            await message.answer("Заявка уже обработана или недоступна.", reply_markup=ADMIN_MENU)
             return
         checked = draft.get("confirmed")
         needs_offer = (
@@ -500,9 +500,9 @@ async def record_comment(message: Message, state: FSMContext) -> None:
     )
 
 
-async def send_result(bot: Bot, number: int) -> str:
+async def send_result(bot: Bot, number: int, staff_ids: set[int]) -> str:
     request = get_request(number)
-    if request is None or not begin_delivery(number):
+    if request is None or request["chat_id"] in staff_ids or not begin_delivery(number):
         return "Повторная отправка остановлена. Проверьте состояние в карточке заявки."
     markup = None
     if request["status"] == "accepted":
@@ -526,9 +526,9 @@ async def send_result(bot: Bot, number: int) -> str:
     return "Студенту отправлено уведомление."
 
 
-async def send_tariff_offer(bot: Bot, number: int) -> str:
+async def send_tariff_offer(bot: Bot, number: int, staff_ids: set[int]) -> str:
     request = get_request(number)
-    if request is None or request["status"] != "awaiting_tariff":
+    if request is None or request["status"] != "awaiting_tariff" or request["chat_id"] in staff_ids:
         return "Предложение уже недоступно."
     if request["closed_at"] is not None or (request["ends_at"] is not None and request["ends_at"] <= time()):
         return "Сеанс уже завершился или закрыт."
@@ -546,18 +546,23 @@ async def send_tariff_offer(bot: Bot, number: int) -> str:
 
 
 @router.callback_query(RequestAction.filter(F.action == "resend_tariff"))
-async def resend_tariff(callback: CallbackQuery, callback_data: RequestAction, bot: Bot) -> None:
+async def resend_tariff(callback: CallbackQuery, callback_data: RequestAction, bot: Bot, staff_ids: set[int]) -> None:
     await callback.answer()
     if isinstance(callback.message, Message):
         async with archive_lock:
-            response = await send_tariff_offer(bot, callback_data.number)
+            response = await send_tariff_offer(bot, callback_data.number, staff_ids)
         await callback.message.answer(response)
 
 
 @router.message(Review.confirm, F.text == CONFIRM_DECISION)
-async def confirm_review(message: Message, state: FSMContext, bot: Bot) -> None:
+async def confirm_review(message: Message, state: FSMContext, bot: Bot, staff_ids: set[int]) -> None:
     draft = await state.get_data()
     number = draft["number"]
+    request = get_request(number)
+    if request is not None and request["chat_id"] in staff_ids:
+        await state.clear()
+        await message.answer("Заявитель сейчас в служебной роли. Заявка доступна для просмотра.", reply_markup=ADMIN_MENU)
+        return
     if draft["action"] == "contact":
         await state.clear()
         async with archive_lock:
@@ -574,7 +579,7 @@ async def confirm_review(message: Message, state: FSMContext, bot: Bot) -> None:
                     response = "Telegram отклонил отправку сообщения."
                 except TelegramAPIError:
                     response = "Доставка не подтверждена. Проверьте, получил ли студент сообщение."
-        await message.answer(response, reply_markup=keyboard(APPLY, MY_REQUESTS))
+        await message.answer(response, reply_markup=ADMIN_MENU)
         return
     async with archive_lock:
         try:
@@ -594,26 +599,26 @@ async def confirm_review(message: Message, state: FSMContext, bot: Bot) -> None:
             await message.answer(
                 f"Для заявки #{number} доступно билетов — {error.remaining}. "
                 f"Откройте /request {number}, чтобы сообщить студенту о доступном варианте.",
-                reply_markup=keyboard(APPLY, MY_REQUESTS),
+                reply_markup=ADMIN_MENU,
             )
             return
         except InventoryNotConfigured:
             await state.clear()
             await message.answer(
                 "Для этой категории ещё не задан лимит билетов. Укажите его в афише перед одобрением.",
-                reply_markup=keyboard(APPLY, MY_REQUESTS),
+                reply_markup=ADMIN_MENU,
             )
             return
         except PerformanceUnavailable:
             await state.clear()
-            await message.answer("Этот сеанс уже завершился или закрыт.", reply_markup=keyboard(APPLY, MY_REQUESTS))
+            await message.answer("Этот сеанс уже завершился или закрыт.", reply_markup=ADMIN_MENU)
             return
         await state.clear()
         if saved == "offered":
-            delivery = await send_tariff_offer(bot, number)
+            delivery = await send_tariff_offer(bot, number, staff_ids)
             response = f"Заявка #{number}. {delivery}\n\nКарточка — /request {number}"
         elif saved:
-            delivery = await send_result(bot, number)
+            delivery = await send_result(bot, number, staff_ids)
             visitors = ""
             if draft["action"] == "accepted":
                 approved_request = get_request(number)
@@ -628,7 +633,7 @@ async def confirm_review(message: Message, state: FSMContext, bot: Bot) -> None:
             response = f"Заявка #{number}. Решение сохранено. {delivery}{visitors}\n\nКарточка — /request {number}"
         else:
             response = "Заявка уже обработана или отозвана."
-    await message.answer(response, reply_markup=keyboard(APPLY, MY_REQUESTS))
+    await message.answer(response, reply_markup=ADMIN_MENU)
 
 
 @router.message(Review.confirm, review_text)
@@ -637,10 +642,10 @@ async def remind_to_confirm(message: Message) -> None:
 
 
 @router.callback_query(RequestAction.filter(F.action == "notify"))
-async def retry_delivery(callback: CallbackQuery, callback_data: RequestAction, bot: Bot) -> None:
+async def retry_delivery(callback: CallbackQuery, callback_data: RequestAction, bot: Bot, staff_ids: set[int]) -> None:
     await callback.answer()
     if isinstance(callback.message, Message):
         number = callback_data.number
         async with archive_lock:
-            delivery = await send_result(bot, number)
+            delivery = await send_result(bot, number, staff_ids)
         await callback.message.answer(f"Заявка #{number}. {delivery}\nКарточка — /request {number}")

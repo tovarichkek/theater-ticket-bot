@@ -13,7 +13,7 @@ from pydantic import Field
 from catalog import category_key
 from database import create_event, get_performance, known_ticket_file, update_event_info
 from event_info import event_time
-from ui import APPLY, CANCEL, MY_REQUESTS, keyboard
+from ui import ADMIN_MENU, CANCEL, keyboard
 
 CREATE_EVENT = "admin_create_event"
 CONFIRM_EVENT = "Создать сеанс"
@@ -152,7 +152,7 @@ async def record_photo(message: Message, state: FSMContext) -> None:
         await state.clear()
         await message.answer(
             "Фото и описание сохранены. Откройте /events." if saved else "Сеанс уже недоступен.",
-            reply_markup=keyboard(APPLY, MY_REQUESTS),
+            reply_markup=ADMIN_MENU,
         )
         return
     await state.set_state(EventDraft.capacities)
@@ -280,11 +280,11 @@ async def confirm_event(message: Message, state: FSMContext) -> None:
     except sqlite3.IntegrityError:
         await state.clear()
         await message.answer("Один из файлов уже добавлен в другой сеанс. Начните заново через /newevent.",
-                             reply_markup=keyboard(APPLY, MY_REQUESTS))
+                             reply_markup=ADMIN_MENU)
         return
     await state.clear()
     if result is None:
-        await message.answer("Такой сеанс уже есть. Откройте /events.", reply_markup=keyboard(APPLY, MY_REQUESTS))
+        await message.answer("Такой сеанс уже есть. Откройте /events.", reply_markup=ADMIN_MENU)
     else:
         await message.answer(f"Сеанс #{result} создан и появился в афише. Открыть список — /events.",
-                             reply_markup=keyboard(APPLY, MY_REQUESTS))
+                             reply_markup=ADMIN_MENU)

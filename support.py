@@ -8,15 +8,16 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from pydantic import Field
 
 from archive import archive_lock
+from roles import HasRole, Role
 from student import StudentView, application_list, owned_request
 from support_store import (
     LinkNoLongerAvailable, answer_case, can_replace_link, get_case, latest_case, open_case, open_case_shows, open_cases,
 )
-from ui import APPLY, CANCEL, MY_REQUESTS, PAGE_SIZE, VIEW_SUPPORT, keyboard, page_markup, page_title, update_card, valid_http_link
+from ui import ADMIN_MENU, CANCEL, MAIN_MENU, PAGE_SIZE, VIEW_SUPPORT, keyboard, page_markup, page_title, update_card, valid_http_link
 
 student_router = Router()
-student_router.message.filter(F.chat.type == "private")
-student_router.callback_query.filter(F.message.chat.type == "private")
+student_router.message.filter(F.chat.type == "private", HasRole(Role.STUDENT))
+student_router.callback_query.filter(F.message.chat.type == "private", HasRole(Role.STUDENT))
 admin_router = Router()
 CONFIRM_REPLY = "Отправить ответ"
 LINK_BROKEN = "Ссылка не открывается"
@@ -121,11 +122,11 @@ async def submit_issue(message: Message, state: FSMContext) -> None:
             f"Обращение #{case_number} по заявке #{number} принято. Вам ответят здесь."
             if created else f"Обращение #{case_number} уже ждёт ответа."
         )
-    await message.answer(response, reply_markup=keyboard(APPLY, MY_REQUESTS))
+    await message.answer(response, reply_markup=MAIN_MENU)
 
 
-def cases_page(index: int, show_id: int | None = None):
-    rows, index, pages, total = open_cases(index, PAGE_SIZE, show_id=show_id)
+def cases_page(index: int, staff_ids: set[int], show_id: int | None = None):
+    rows, index, pages, total = open_cases(index, PAGE_SIZE, show_id=show_id, staff_ids=staff_ids)
     back = button("По спектаклю", "shows") if show_id is None else button("← Спектакли", "shows")
     if not rows:
         return "Открытых обращений пока нет.", InlineKeyboardMarkup(inline_keyboard=[[back]]) if show_id else None
@@ -140,8 +141,8 @@ def cases_page(index: int, show_id: int | None = None):
     )
 
 
-def shows_page(index: int):
-    rows, index, pages, total = open_case_shows(index, PAGE_SIZE)
+def shows_page(index: int, staff_ids: set[int]):
+    rows, index, pages, total = open_case_shows(index, PAGE_SIZE, staff_ids=staff_ids)
     items = [button(f"{row['show'][:36]} · {row['theater'][:25]}", "by_show", row["id"]) for row in rows]
     title = page_title("Укажите спектакль", index, pages, total) if items else "Спектаклей с открытыми обращениями пока нет."
     return title, page_markup(
@@ -151,26 +152,26 @@ def shows_page(index: int):
 
 @admin_router.message(Command("support"))
 @admin_router.message(StateFilter(None), F.text == VIEW_SUPPORT)
-async def support_queue(message: Message) -> None:
-    text, markup = cases_page(0)
+async def support_queue(message: Message, staff_ids: set[int]) -> None:
+    text, markup = cases_page(0, staff_ids)
     await message.answer(text, reply_markup=markup)
 
 
 @admin_router.callback_query(SupportView.filter(F.action.in_({"list", "shows", "by_show"})))
-async def support_page(callback: CallbackQuery, callback_data: SupportView) -> None:
+async def support_page(callback: CallbackQuery, callback_data: SupportView, staff_ids: set[int]) -> None:
     if callback_data.action == "shows":
-        text, markup = shows_page(callback_data.page)
+        text, markup = shows_page(callback_data.page, staff_ids)
     else:
         show_id = callback_data.number if callback_data.action == "by_show" else None
-        text, markup = cases_page(callback_data.page, show_id)
+        text, markup = cases_page(callback_data.page, staff_ids, show_id)
     await update_card(callback, text, markup)
 
 
 @admin_router.callback_query(SupportView.filter(F.action == "open"))
-async def show_case(callback: CallbackQuery, callback_data: SupportView) -> None:
+async def show_case(callback: CallbackQuery, callback_data: SupportView, staff_ids: set[int]) -> None:
     case = get_case(callback_data.number)
-    if case is None or case["answered_at"] is not None:
-        await callback.answer("Обращение уже обработано или в архиве.", show_alert=True)
+    if case is None or case["answered_at"] is not None or case["chat_id"] in staff_ids:
+        await callback.answer("Обращение больше недоступно в очереди.", show_alert=True)
         return
     text = (
         f"{TITLES[case['kind']]} · обращение #{case['id']} к заявке #{case['request_id']}\n"
@@ -190,10 +191,10 @@ async def show_case(callback: CallbackQuery, callback_data: SupportView) -> None
 
 
 @admin_router.callback_query(SupportView.filter(F.action.in_({"replace", "reply"})))
-async def start_reply(callback: CallbackQuery, callback_data: SupportView, state: FSMContext) -> None:
+async def start_reply(callback: CallbackQuery, callback_data: SupportView, state: FSMContext, staff_ids: set[int]) -> None:
     case = get_case(callback_data.number)
-    if case is None or case["answered_at"] is not None:
-        await callback.answer("Обращение уже обработано или в архиве.", show_alert=True)
+    if case is None or case["answered_at"] is not None or case["chat_id"] in staff_ids:
+        await callback.answer("Обращение больше недоступно в очереди.", show_alert=True)
         return
     if callback_data.action == "replace" and case["kind"] != "link":
         await callback.answer("На вопрос можно отправить текстовый ответ.", show_alert=True)
@@ -239,15 +240,20 @@ async def capture_answer(message: Message, state: FSMContext) -> None:
 
 
 @admin_router.message(SupportReply.confirm, F.text == CONFIRM_REPLY)
-async def send_reply(message: Message, state: FSMContext, bot: Bot) -> None:
+async def send_reply(message: Message, state: FSMContext, bot: Bot, staff_ids: set[int]) -> None:
     draft = await state.get_data()
     async with archive_lock:
+        case = get_case(draft["case_number"])
+        if case is not None and case["chat_id"] in staff_ids:
+            await state.clear()
+            await message.answer("Обращение больше недоступно в очереди.", reply_markup=ADMIN_MENU)
+            return
         try:
             chat_id = answer_case(draft["case_number"], message.from_user.id, draft["answer"], draft["link"])
         except LinkNoLongerAvailable:
             await state.clear()
             await message.answer("Заявка уже закрыта. Можно открыть обращение и ответить без новой ссылки.",
-                                 reply_markup=keyboard(APPLY, MY_REQUESTS))
+                                 reply_markup=ADMIN_MENU)
             return
         await state.clear()
         if chat_id is None:
@@ -258,4 +264,4 @@ async def send_reply(message: Message, state: FSMContext, bot: Bot) -> None:
                 response = "Ответ сохранён и отправлен студенту."
             except TelegramAPIError:
                 response = "Ответ сохранён в карточке заявки. Telegram не подтвердил доставку уведомления."
-    await message.answer(response, reply_markup=keyboard(APPLY, MY_REQUESTS))
+    await message.answer(response, reply_markup=ADMIN_MENU)

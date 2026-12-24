@@ -46,7 +46,7 @@ MAIN_MENU = keyboard(APPLY, MY_REQUESTS, SUBSCRIPTIONS)
 ADMIN_MENU = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text=VIEW_QUEUE), KeyboardButton(text=VIEW_SUPPORT)],
-        *MAIN_MENU.keyboard,
+        [KeyboardButton(text=SUBSCRIPTIONS)],
         [KeyboardButton(text=SECRET_CODE)],
     ],
     resize_keyboard=True,

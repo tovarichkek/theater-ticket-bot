@@ -501,13 +501,14 @@ def _page(
         return rows, index, pages, total
 
 
-def new_requests(after: int, index: int, limit: int, path: Path = DATABASE):
+def new_requests(after: int, index: int, limit: int, path: Path = DATABASE, *, staff_ids: set[int] | None = None):
     return _page("""
             SELECT id, theater, show, performance, category, quantity, notes, display_name, username, chat_id
             FROM requests
             WHERE status = 'new' AND id > ?
+              AND chat_id NOT IN (SELECT value FROM json_each(?))
             ORDER BY id
-        """, (after,), index, limit, path)
+        """, (after, json.dumps(sorted(staff_ids or ()))), index, limit, path)
 
 
 def student_requests(

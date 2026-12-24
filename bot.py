@@ -14,7 +14,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import BotCommand, BotCommandScopeChat, CallbackQuery, Message
+from aiogram.types import BotCommand, BotCommandScopeChat, CallbackQuery, Message, ReplyKeyboardRemove
 from aiogram.utils.token import TokenValidationError
 
 from admin import router as admin_router
@@ -26,8 +26,9 @@ from database import (
 )
 from event_creation import CREATE_EVENT
 from event_info import event_time, send_event_card
-from notifications import notification_loop, router as notifications_router, subscribe_chat
+from notifications import notification_loop, router as notifications_router, set_subscription, subscribe_chat
 from report_handlers import router as report_router
+from roles import HasRole, Role, configured_roles, role_of
 from student import router as student_router
 from support import student_router as link_support_router
 from tariffs import has_tariffs
@@ -39,27 +40,37 @@ from ui import (
 SKIP = "Без пожеланий"
 CONFIRM = "Подтвердить заявку"
 MAX_NOTES = 400
-PUBLIC_COMMANDS = [
-    BotCommand(command="start", description="Открыть главное меню"),
+START_COMMAND = BotCommand(command="start", description="Открыть главное меню")
+COMMON_COMMANDS = [
+    START_COMMAND,
     BotCommand(command="help", description="Показать список команд"),
+    BotCommand(command="cancel", description="Отменить текущее действие"),
+]
+STUDENT_COMMANDS = COMMON_COMMANDS + [
     BotCommand(command="my", description="Посмотреть свои заявки"),
     BotCommand(command="myapproved", description="Посмотреть свои одобренные заявки"),
     BotCommand(command="link", description="Сообщить о проблеме со ссылкой"),
     BotCommand(command="ask", description="Задать вопрос по заявке"),
-    BotCommand(command="cancel", description="Отменить текущее действие"),
 ]
-ADMIN_COMMANDS = [
+ADMIN_COMMANDS = COMMON_COMMANDS + [
     BotCommand(command="queue", description="Показать новые заявки"),
     BotCommand(command="approved", description="Показать одобренные заявки по сеансам"),
     BotCommand(command="events", description="Посмотреть и закрыть сеанс"),
     BotCommand(command="newevent", description="Создать сеанс и указать запас билетов"),
     BotCommand(command="request", description="Открыть заявку по номеру"),
     BotCommand(command="support", description="Посмотреть обращения студентов"),
+    BotCommand(command="report", description="Получить отчёт по одобренным заявкам"),
 ]
-REPORT_COMMAND = BotCommand(command="report", description="Получить отчёт по одобренным заявкам")
+ADMINISTRATION_COMMANDS = [BotCommand(command="start", description="Подключить ежедневный отчёт")]
 
 router = Router()
 router.message.filter(F.chat.type == "private")
+router.callback_query.filter(F.message.chat.type == "private")
+application_router = Router()
+application_router.message.filter(HasRole(Role.STUDENT))
+application_router.callback_query.filter(HasRole(Role.STUDENT))
+fallback_router = Router()
+router.include_routers(application_router, fallback_router)
 
 
 class Application(StatesGroup):
@@ -174,14 +185,14 @@ async def archive_loop() -> None:
 
 async def register_commands(bot: Bot, admin_ids: set[int], administration_ids: set[int]) -> None:
     try:
-        await bot.set_my_commands(PUBLIC_COMMANDS)
+        await bot.set_my_commands(STUDENT_COMMANDS)
     except TelegramAPIError as error:
         logging.warning("Меню команд Telegram не обновлено: %s", type(error).__name__)
     updated = 0
     for user_id in sorted(admin_ids | administration_ids):
         try:
             await bot.set_my_commands(
-                PUBLIC_COMMANDS + (ADMIN_COMMANDS if user_id in admin_ids else []) + [REPORT_COMMAND],
+                ADMIN_COMMANDS if user_id in admin_ids else ADMINISTRATION_COMMANDS,
                 scope=BotCommandScopeChat(chat_id=user_id),
             )
             updated += 1
@@ -191,26 +202,39 @@ async def register_commands(bot: Bot, admin_ids: set[int], administration_ids: s
 
 
 @router.message(CommandStart())
-async def start(message: Message, state: FSMContext, admin_ids: set[int]) -> None:
+async def start(
+    message: Message, state: FSMContext, bot: Bot, admin_ids: set[int], administration_ids: set[int],
+) -> None:
     await state.clear()
-    subscribe_chat(message.chat.id)
-    is_admin = message.from_user is not None and message.from_user.id in admin_ids
-    text = "Откройте заявки или вопросы в нижнем меню." if is_admin else "Здесь можно подать заявку на билеты."
-    await message.answer(text, reply_markup=ADMIN_MENU if is_admin else MAIN_MENU)
+    chat_id = message.chat.id
+    role = role_of(chat_id, admin_ids, administration_ids)
+    if role == Role.ADMINISTRATION:
+        set_subscription(chat_id, "administration_report", True)
+        await message.answer(
+            "Ежедневный отчёт для администрации подключён. Он приходит в 12:00 МСК.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        return
+    subscribe_chat(chat_id)
+    if role == Role.ADMIN:
+        await message.answer("Меню активиста. Откройте заявки или вопросы внизу.", reply_markup=ADMIN_MENU)
+        return
+    try:
+        await bot.delete_my_commands(scope=BotCommandScopeChat(chat_id=chat_id))
+    except TelegramAPIError as error:
+        logging.warning("Личное меню Telegram не сброшено: %s", type(error).__name__)
+    await message.answer("Здесь можно подать заявку на билеты.", reply_markup=MAIN_MENU)
 
 
-@router.callback_query(F.message.chat.type == "private", F.data.in_({"membership:yes", "membership:no"}))
+@application_router.callback_query(F.data.in_({"membership:yes", "membership:no"}))
 async def outdated_membership(callback: CallbackQuery) -> None:
     await callback.answer("Льготу проверяют при рассмотрении заявки.", show_alert=True)
 
 
-@router.message(Command("help"))
-async def help_commands(message: Message, admin_ids: set[int], administration_ids: set[int] | None = None) -> None:
-    chat_id = message.chat.id
-    is_admin = chat_id in admin_ids
-    commands = PUBLIC_COMMANDS + (ADMIN_COMMANDS if is_admin else [])
-    if is_admin or chat_id in (administration_ids or set()):
-        commands = commands + [REPORT_COMMAND]
+@router.message(Command("help"), HasRole(Role.STUDENT, Role.ADMIN))
+async def help_commands(message: Message, admin_ids: set[int]) -> None:
+    is_admin = message.chat.id in admin_ids
+    commands = ADMIN_COMMANDS if is_admin else STUDENT_COMMANDS
     lines = [f"/{item.command} — {item.description}" for item in commands]
     lines.append("\nДля настройки рассылок нажмите «Рассылки» в нижнем меню /start.")
     if is_admin:
@@ -219,28 +243,38 @@ async def help_commands(message: Message, admin_ids: set[int], administration_id
     await message.answer("\n".join(lines), link_preview_options={"is_disabled": True})
 
 
-@router.message(Command("queue", "request", "approved", "events", "newevent", "support", "report"))
+@fallback_router.message(HasRole(Role.ADMINISTRATION))
+async def report_only(message: Message) -> None:
+    await message.answer("Этот чат предназначен для ежедневного отчёта. Для подключения отправьте /start.",
+                         reply_markup=ReplyKeyboardRemove())
+
+
+@fallback_router.message(
+    Command("queue", "request", "approved", "events", "newevent", "support", "report", "my", "myapproved", "link", "ask"),
+)
 async def restricted_command(message: Message) -> None:
     await message.answer("Недостаточно прав для этой команды.")
 
 
-@router.callback_query(
+@fallback_router.callback_query(
     F.data.startswith("request:") | F.data.startswith("adminview:") | F.data.startswith("report:")
     | F.data.startswith("support:") | F.data.startswith("event_info:") | (F.data == CREATE_EVENT)
+    | F.data.startswith("student:") | F.data.startswith("subscription:") | F.data.startswith("membership:")
+    | (F.data == REAPPLY)
 )
 async def restricted_action(callback: CallbackQuery) -> None:
-    await callback.answer("Откройте карточку из своего служебного меню.", show_alert=True)
+    await callback.answer("Эта кнопка недоступна. Откройте своё меню через /start.", show_alert=True)
 
 
-@router.message(Command("cancel"))
-@router.message(F.text == CANCEL)
+@router.message(Command("cancel"), HasRole(Role.STUDENT, Role.ADMIN))
+@router.message(F.text == CANCEL, HasRole(Role.STUDENT, Role.ADMIN))
 async def cancel(message: Message, state: FSMContext, admin_ids: set[int]) -> None:
     await state.clear()
     is_admin = message.from_user is not None and message.from_user.id in admin_ids
     await message.answer("Текущее действие отменено.", reply_markup=ADMIN_MENU if is_admin else MAIN_MENU)
 
 
-@router.message(StateFilter(None), F.text == APPLY)
+@application_router.message(StateFilter(None), F.text == APPLY)
 async def begin_application(message: Message, state: FSMContext, catalog: dict) -> None:
     catalog = current_catalog(catalog)
     closed = closed_performances()
@@ -257,14 +291,14 @@ async def begin_application(message: Message, state: FSMContext, catalog: dict) 
     await message.answer("Выберите театр.", reply_markup=keyboard(*theaters, CANCEL))
 
 
-@router.callback_query(F.data == REAPPLY, F.message.chat.type == "private")
+@application_router.callback_query(F.data == REAPPLY)
 async def apply_again(callback: CallbackQuery, state: FSMContext, catalog: dict) -> None:
     await callback.answer()
     if isinstance(callback.message, Message):
         await begin_application(callback.message, state, catalog)
 
 
-@router.message(Application.theater)
+@application_router.message(Application.theater)
 async def choose_show(message: Message, state: FSMContext, catalog: dict, bot: Bot) -> None:
     catalog = current_catalog(catalog)
     theater = message.text
@@ -290,7 +324,7 @@ async def choose_show(message: Message, state: FSMContext, catalog: dict, bot: B
     await message.answer("Выберите спектакль.", reply_markup=keyboard(*available, CANCEL))
 
 
-@router.message(Application.show)
+@application_router.message(Application.show)
 async def choose_performance(message: Message, state: FSMContext, catalog: dict, bot: Bot) -> None:
     theater = (await state.get_data())["theater"]
     shows = current_catalog(catalog).get(theater, {})
@@ -310,7 +344,7 @@ async def choose_performance(message: Message, state: FSMContext, catalog: dict,
     await message.answer("Выберите сеанс.", reply_markup=keyboard(*performances, CANCEL))
 
 
-@router.message(Application.performance)
+@application_router.message(Application.performance)
 async def choose_category(message: Message, state: FSMContext, catalog: dict, demo_catalog: bool = False) -> None:
     draft = await state.get_data()
     theater, show = draft["theater"], draft["show"]
@@ -347,7 +381,7 @@ async def choose_category(message: Message, state: FSMContext, catalog: dict, de
     await message.answer(prompt, reply_markup=keyboard(*options, CANCEL))
 
 
-@router.message(Application.category)
+@application_router.message(Application.category)
 async def choose_quantity(message: Message, state: FSMContext) -> None:
     draft = await state.get_data()
     category = draft["options"].get(message.text)
@@ -369,7 +403,7 @@ async def choose_quantity(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.message(Application.quantity)
+@application_router.message(Application.quantity)
 async def ask_attendees(message: Message, state: FSMContext) -> None:
     draft = await state.get_data()
     seance = draft["theater"], draft["show"], draft["performance"]
@@ -403,7 +437,7 @@ async def ask_attendees(message: Message, state: FSMContext) -> None:
     await message.answer(prompt, reply_markup=keyboard(CANCEL))
 
 
-@router.message(Application.attendees)
+@application_router.message(Application.attendees)
 async def ask_notes(message: Message, state: FSMContext) -> None:
     draft = await state.get_data()
     quantity = draft["quantity"]
@@ -428,7 +462,7 @@ async def ask_notes(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.message(Application.notes)
+@application_router.message(Application.notes)
 async def confirm_details(message: Message, state: FSMContext) -> None:
     notes = (message.text or "").strip()
     if not notes or len(notes) > MAX_NOTES:
@@ -443,7 +477,7 @@ async def confirm_details(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.message(Application.confirmation, F.text == CONFIRM)
+@application_router.message(Application.confirmation, F.text == CONFIRM)
 async def save_application(message: Message, state: FSMContext) -> None:
     draft = await state.get_data()
     if draft["ends_at"] is not None and draft["ends_at"] <= int(time()):
@@ -476,14 +510,15 @@ async def save_application(message: Message, state: FSMContext) -> None:
     await state.clear()
 
 
-@router.message(Application.confirmation)
+@application_router.message(Application.confirmation)
 async def remind_to_confirm(message: Message) -> None:
     await message.answer("Нажмите «Подтвердить заявку» или «Отменить заполнение».")
 
 
-@router.message()
-async def unknown(message: Message) -> None:
-    await message.answer("Чтобы открыть меню, отправьте /start.", reply_markup=MAIN_MENU)
+@fallback_router.message()
+async def unknown(message: Message, admin_ids: set[int]) -> None:
+    menu = ADMIN_MENU if message.chat.id in admin_ids else MAIN_MENU
+    await message.answer("Чтобы открыть меню, отправьте /start.", reply_markup=menu)
 
 
 async def main() -> None:
@@ -499,12 +534,7 @@ async def main() -> None:
             token = testing_token
         if not isinstance(token, str) or not token.strip():
             raise ValueError("Добавьте токен в config.local.json.")
-        roles = {}
-        for field in ("admin_ids", "administration_ids"):
-            ids = config.get(field, [])
-            if not isinstance(ids, list) or any(type(value) is not int or value <= 0 for value in ids):
-                raise ValueError(f"Поле {field} должно содержать список числовых Telegram ID.")
-            roles[field] = set(ids)
+        roles = configured_roles(config)
         local_catalog = PROJECT / "catalog.local.json"
         demo_catalog = test_mode() or not local_catalog.exists()
         bot = Bot(token=token.strip())

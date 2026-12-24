@@ -1,25 +1,19 @@
 import asyncio
 
 from aiogram import F, Router
-from aiogram.filters import BaseFilter, Command
+from aiogram.filters import Command
 from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from database import approved_report_rows
 from report import report_messages, session_totals
 from report_pdf import summary_pdf
+from roles import HasRole, Role
 
 router = Router()
 
 
-class CanReadReports(BaseFilter):
-    async def __call__(
-        self, event: Message | CallbackQuery, admin_ids: set[int], administration_ids: set[int] | None = None,
-    ) -> bool:
-        return event.from_user is not None and event.from_user.id in (admin_ids | (administration_ids or set()))
-
-
-router.message.filter(F.chat.type == "private", CanReadReports())
-router.callback_query.filter(F.message.chat.type == "private", CanReadReports())
+router.message.filter(F.chat.type == "private", HasRole(Role.ADMIN))
+router.callback_query.filter(F.message.chat.type == "private", HasRole(Role.ADMIN))
 
 
 @router.message(Command("report"))

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import sqlite3
 from contextlib import closing
@@ -16,6 +17,7 @@ from archive import archive_lock
 from database import DATABASE, approved_report_rows, get_performance
 from event_info import MOSCOW, send_event_card
 from report import report_messages, session_totals
+from roles import HasRole, Role, role_of
 from ui import ADMIN_MENU, MAIN_MENU, SUBSCRIPTIONS, keyboard
 
 LABELS = {
@@ -27,8 +29,8 @@ LABELS = {
 MENU_TEXT = "Рассылки\n\nНажмите кнопку внизу экрана, чтобы включить или отключить рассылку."
 BACK_TO_MENU = "Вернуться в главное меню"
 router = Router()
-router.message.filter(F.chat.type == "private")
-router.callback_query.filter(F.message.chat.type == "private")
+router.message.filter(F.chat.type == "private", HasRole(Role.STUDENT, Role.ADMIN))
+router.callback_query.filter(F.message.chat.type == "private", HasRole(Role.STUDENT, Role.ADMIN))
 
 
 class Subscription(CallbackData, prefix="subscription"):
@@ -57,12 +59,12 @@ def subscribe_chat(chat_id: int, path: Path = DATABASE) -> None:
 
 
 def topics(chat_id: int, admin_ids: set[int], administration_ids: set[int]) -> list[str]:
-    available = ["reminders", "weekly"]
-    if chat_id in admin_ids:
-        available.append("admin_digest")
-    if chat_id in administration_ids:
-        available.append("administration_report")
-    return available
+    role = role_of(chat_id, admin_ids, administration_ids)
+    if role == Role.ADMIN:
+        return ["admin_digest"]
+    if role == Role.STUDENT:
+        return ["reminders", "weekly"]
+    return []
 
 
 def delivery_kind(kind: str) -> str:
@@ -142,6 +144,7 @@ def scheduled_jobs(
     day = now.date().isoformat()
     tomorrow = datetime.combine(now.date() + timedelta(days=1), time(), MOSCOW)
     day_after = tomorrow + timedelta(days=1)
+    staff_ids = admin_ids | administration_ids
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.row_factory = sqlite3.Row
         old = (now.date() - timedelta(days=35)).isoformat()
@@ -151,11 +154,13 @@ def scheduled_jobs(
         )}
         prefs = {row["chat_id"]: row for row in connection.execute("SELECT * FROM notification_preferences")}
         jobs = []
-        for chat_id in sorted(admin_ids | administration_ids):
+        for chat_id in sorted(staff_ids):
             row = prefs.get(chat_id)
-            if chat_id in admin_ids and (row is None or row["admin_digest"]):
+            if row is None:
+                continue
+            if chat_id in admin_ids and row["admin_digest"]:
                 jobs.append(("admin_digest", chat_id, 0))
-            elif chat_id in administration_ids and (row is None or row["administration_report"]):
+            elif chat_id in administration_ids and row["administration_report"]:
                 jobs.append(("administration_report", chat_id, 0))
         jobs.extend(("reminders", row["chat_id"], row["id"]) for row in connection.execute("""
             SELECT DISTINCT requests.chat_id, performances.id
@@ -164,13 +169,14 @@ def scheduled_jobs(
             WHERE requests.status = 'accepted' AND performances.closed_at IS NULL
               AND reminders = 1 AND COALESCE(starts_at, ends_at) >= ? AND COALESCE(starts_at, ends_at) < ?
             ORDER BY performances.id, requests.chat_id
-        """, (int(tomorrow.timestamp()), int(day_after.timestamp()))))
+        """, (int(tomorrow.timestamp()), int(day_after.timestamp()))) if row["chat_id"] not in staff_ids)
         if now.weekday() == 0:
             events = connection.execute("""
                 SELECT id FROM performances WHERE closed_at IS NULL
                   AND COALESCE(starts_at, ends_at) > ? ORDER BY COALESCE(starts_at, ends_at), id
             """, (int(now.timestamp()),)).fetchall()
-            jobs.extend(("weekly", chat_id, event["id"]) for event in events for chat_id, row in prefs.items() if row["weekly"])
+            subscribers = [chat_id for chat_id, row in prefs.items() if chat_id not in staff_ids and row["weekly"]]
+            jobs.extend(("weekly", chat_id, event["id"]) for event in events for chat_id in subscribers)
     return [job for job in jobs if (delivery_kind(job[0]), job[1], job[2]) not in claimed]
 
 
@@ -180,7 +186,7 @@ def claim_delivery(day: str, kind: str, chat_id: int, item: int, path: Path = DA
         row = connection.execute("SELECT * FROM notification_preferences WHERE chat_id = ?", (chat_id,)).fetchone()
         if (row is None and item) or (row is not None and not row[kind]):
             return False
-        # A person assigned to both roles gets one report for the day.
+        # One report per day even if the user's role has changed.
         return bool(connection.execute(
             "INSERT OR IGNORE INTO notification_deliveries VALUES (?, ?, ?, ?)",
             (day, delivery_kind(kind), chat_id, item),
@@ -194,12 +200,14 @@ def release_delivery(day: str, kind: str, chat_id: int, item: int, path: Path = 
         """, (day, delivery_kind(kind), chat_id, item))
 
 
-def pending_counts(path: Path = DATABASE) -> tuple[int, int]:
+def pending_counts(path: Path = DATABASE, *, staff_ids: set[int] | None = None) -> tuple[int, int]:
     with closing(sqlite3.connect(path)) as connection:
         return connection.execute("""
-            SELECT (SELECT COUNT(*) FROM requests WHERE status = 'new'),
-                   (SELECT COUNT(*) FROM link_cases WHERE answered_at IS NULL)
-        """).fetchone()
+            WITH staff AS (SELECT value FROM json_each(?))
+            SELECT (SELECT COUNT(*) FROM requests WHERE status = 'new' AND chat_id NOT IN (SELECT value FROM staff)),
+                   (SELECT COUNT(*) FROM link_cases JOIN requests ON requests.id = request_id
+                    WHERE answered_at IS NULL AND chat_id NOT IN (SELECT value FROM staff))
+        """, (json.dumps(sorted(staff_ids or ())),)).fetchone()
 
 
 def reminder_quantity(chat_id: int, event_id: int, path: Path = DATABASE) -> int:
@@ -211,7 +219,7 @@ def reminder_quantity(chat_id: int, event_id: int, path: Path = DATABASE) -> int
         """, (chat_id, event_id)).fetchone()[0]
 
 
-async def deliver_job(bot: Bot, day: str, job: tuple[str, int, int]) -> float:
+async def deliver_job(bot: Bot, day: str, job: tuple[str, int, int], staff_ids: set[int]) -> float:
     kind, chat_id, item = job
     async with archive_lock:
         event = get_performance(item) if item else None
@@ -236,7 +244,7 @@ async def deliver_job(bot: Bot, day: str, job: tuple[str, int, int]) -> float:
                 rows = approved_report_rows()
                 messages = report_messages(session_totals(rows), rows)
                 if kind == "admin_digest":
-                    pending, open_cases = pending_counts()
+                    pending, open_cases = pending_counts(staff_ids=staff_ids)
                     messages[0] = (
                         f"Сводка на сегодня\nНовых заявок — {pending}\nОткрытых обращений — {open_cases}\n\n{messages[0]}"
                     )
@@ -261,7 +269,7 @@ async def run_notifications(bot: Bot, admin_ids: set[int], administration_ids: s
         return 0
     day = now.date().isoformat()
     for job in scheduled_jobs(now, admin_ids, administration_ids):
-        retry_after = await deliver_job(bot, day, job)
+        retry_after = await deliver_job(bot, day, job, admin_ids | administration_ids)
         if retry_after:
             return retry_after
     return 0

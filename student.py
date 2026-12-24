@@ -6,6 +6,7 @@ from pydantic import Field
 
 from archive import archive_lock
 from database import cancel_request, get_request, is_current_approval, respond_to_tariff, student_requests
+from roles import HasRole, Role
 from support_store import can_replace_link, latest_cases
 from tariffs import has_tariffs, saved_tariff_review
 from tickets import deliver_tickets, order_tickets
@@ -14,8 +15,8 @@ from ui import (
 )
 
 router = Router()
-router.message.filter(F.chat.type == "private")
-router.callback_query.filter(F.message.chat.type == "private")
+router.message.filter(F.chat.type == "private", HasRole(Role.STUDENT))
+router.callback_query.filter(F.message.chat.type == "private", HasRole(Role.STUDENT))
 
 
 class StudentView(CallbackData, prefix="student"):
