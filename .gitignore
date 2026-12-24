@@ -8,3 +8,6 @@ backups/
 *.sqlite3
 *.sqlite3-*
 theater-ticket-bot.zip
+test-data/
+test-backups/
+.test-data.lock

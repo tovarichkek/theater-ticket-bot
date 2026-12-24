@@ -4,9 +4,10 @@ from pathlib import Path
 from time import time
 
 from catalog import category_key
+from test_storage import TEST_DATA, test_mode
 
 PROJECT = Path(__file__).resolve().parent
-DATABASE = PROJECT / "data" / "requests.sqlite3"
+DATABASE = (TEST_DATA if test_mode() else PROJECT / "data") / "requests.sqlite3"
 ARCHIVE = DATABASE.with_name("archive.sqlite3")
 MAX_TICKETS = 10
 RESERVATION_MINUTES = 15
@@ -20,6 +21,10 @@ class InventoryNotConfigured(ValueError):
     pass
 
 
+class MembershipRequired(ValueError):
+    pass
+
+
 class InsufficientTickets(ValueError):
     def __init__(self, remaining: int) -> None:
         self.remaining = remaining
@@ -28,6 +33,7 @@ class InsufficientTickets(ValueError):
 
 def initialize(path: Path = DATABASE) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    previous_members = archived_memberships(path.with_name("archive.sqlite3"))
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("""
             CREATE TABLE IF NOT EXISTS requests (
@@ -53,6 +59,21 @@ def initialize(path: Path = DATABASE) -> None:
             connection.execute("ALTER TABLE requests ADD COLUMN membership_confirmed INTEGER")
         if "category_key" not in existing_columns:
             connection.execute("ALTER TABLE requests ADD COLUMN category_key TEXT")
+        if "unit_price" not in existing_columns:
+            connection.execute("ALTER TABLE requests ADD COLUMN unit_price INTEGER")
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS membership_profiles (
+                chat_id INTEGER PRIMARY KEY,
+                member INTEGER NOT NULL CHECK (member IN (0, 1))
+            )
+        """)
+        connection.execute("""
+            INSERT OR IGNORE INTO membership_profiles (chat_id, member)
+            SELECT DISTINCT chat_id, 1 FROM requests WHERE membership_confirmed = 1
+        """)
+        connection.executemany(
+            "INSERT OR IGNORE INTO membership_profiles (chat_id, member) VALUES (?, 1)", previous_members,
+        )
         connection.executemany(
             "UPDATE requests SET category_key = ? WHERE id = ?",
             [(category_key(label), number) for number, label in connection.execute(
@@ -120,9 +141,15 @@ def initialize(path: Path = DATABASE) -> None:
                 category_key TEXT NOT NULL,
                 label TEXT NOT NULL,
                 capacity INTEGER NOT NULL CHECK (capacity >= 0),
+                member_price INTEGER CHECK (member_price >= 0),
+                regular_price INTEGER CHECK (regular_price >= 0),
                 PRIMARY KEY (performance_id, category_key)
             )
         """)
+        category_columns = {column[1] for column in connection.execute("PRAGMA table_info(performance_categories)")}
+        for name in ("member_price", "regular_price"):
+            if name not in category_columns:
+                connection.execute(f"ALTER TABLE performance_categories ADD COLUMN {name} INTEGER")
         connection.execute("""
             CREATE TABLE IF NOT EXISTS payments (
                 request_id INTEGER PRIMARY KEY REFERENCES requests (id),
@@ -178,6 +205,23 @@ def initialize(path: Path = DATABASE) -> None:
         """)
 
 
+def archived_memberships(archive: Path) -> list[tuple[int]]:
+    if not archive.exists():
+        return []
+    with closing(sqlite3.connect(f"{archive.resolve().as_uri()}?mode=ro", uri=True)) as connection:
+        table = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'archived_requests'"
+        ).fetchone()
+        if table is None:
+            return []
+        return connection.execute("""
+            SELECT DISTINCT json_extract(request_json, '$.chat_id')
+            FROM archived_requests
+            WHERE json_extract(request_json, '$.membership_confirmed') = 1
+              AND json_type(request_json, '$.chat_id') = 'integer'
+        """).fetchall()
+
+
 def _remaining(connection, seance: tuple, key: str, now: int) -> int | None:
     inventory = connection.execute("""
         SELECT categories.capacity FROM performance_categories AS categories
@@ -210,6 +254,35 @@ def available_tickets(seance: tuple, labels: list[str], path: Path = DATABASE) -
         return {label: _remaining(connection, seance, category_key(label), now) for label in labels}
 
 
+def membership_status(chat_id: int, path: Path = DATABASE) -> bool | None:
+    with closing(sqlite3.connect(path)) as connection:
+        row = connection.execute("SELECT member FROM membership_profiles WHERE chat_id = ?", (chat_id,)).fetchone()
+        return bool(row[0]) if row is not None else None
+
+
+def record_membership(chat_id: int, member: bool, path: Path = DATABASE) -> bool:
+    with closing(sqlite3.connect(path)) as connection, connection:
+        result = connection.execute("""
+            INSERT INTO membership_profiles (chat_id, member) VALUES (?, ?)
+            ON CONFLICT (chat_id) DO NOTHING
+        """, (chat_id, member))
+        return bool(result.rowcount)
+
+
+def _seat_prices(connection, seance: tuple, member: bool) -> dict[str, int]:
+    rows = connection.execute("""
+        SELECT category_key, CASE WHEN ? THEN member_price ELSE regular_price END
+        FROM performance_categories JOIN performances ON performances.id = performance_id
+        WHERE theater = ? AND show = ? AND performance = ?
+    """, (member, *seance)).fetchall()
+    return {key: price for key, price in rows if price is not None}
+
+
+def seat_prices(seance: tuple, member: bool, path: Path = DATABASE) -> dict[str, int]:
+    with closing(sqlite3.connect(path)) as connection:
+        return _seat_prices(connection, seance, member)
+
+
 def submit(chat_id: int, draft: dict, path: Path = DATABASE) -> int:
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
@@ -230,6 +303,11 @@ def submit(chat_id: int, draft: dict, path: Path = DATABASE) -> int:
         if closed is not None or (end is not None and end <= now):
             raise PerformanceUnavailable
         key = category_key(draft["category"])
+        profile = connection.execute("SELECT member FROM membership_profiles WHERE chat_id = ?", (chat_id,)).fetchone()
+        member = profile[0] if profile is not None else None
+        price = _seat_prices(connection, seance, bool(member)).get(key)
+        if member is None and price is not None:
+            raise MembershipRequired
         remaining = _remaining(connection, seance, key, now)
         if remaining is not None and draft["quantity"] > remaining:
             raise InsufficientTickets(remaining)
@@ -240,11 +318,11 @@ def submit(chat_id: int, draft: dict, path: Path = DATABASE) -> int:
         connection.execute("""
             INSERT INTO requests (
                 id, submission_id, chat_id, theater, show, performance, category, quantity, notes,
-                display_name, username, membership_confirmed, category_key
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                display_name, username, membership_confirmed, category_key, unit_price
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             number, draft["submission_id"], chat_id, *seance, draft["category"], draft["quantity"], draft["notes"],
-            draft.get("display_name"), draft.get("username"), draft.get("membership_confirmed"), key,
+            draft.get("display_name"), draft.get("username"), member, key, price,
         ))
         return number
 
@@ -257,26 +335,35 @@ def sync_performances(seances: list[tuple[str, str, str, int | None]], path: Pat
         """, seances)
 
 
-def sync_inventory(inventory: list[tuple[str, str, str, str, int]], path: Path = DATABASE) -> None:
+def sync_inventory(
+    inventory: list[tuple[str, str, str, str, int]], path: Path = DATABASE, *,
+    prices: dict[tuple[str, str, str, str], tuple[int, int]] | None = None,
+) -> None:
+    prices = prices or {}
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.executemany("""
-            INSERT INTO performance_categories (performance_id, category_key, label, capacity)
-            SELECT id, ?, ?, ? FROM performances
+            INSERT INTO performance_categories (performance_id, category_key, label, capacity, member_price, regular_price)
+            SELECT id, ?, ?, ?, ?, ? FROM performances
             WHERE theater = ? AND show = ? AND performance = ? AND created_by IS NULL
             ON CONFLICT (performance_id, category_key) DO UPDATE SET
-                label = excluded.label, capacity = excluded.capacity
-        """, [(category_key(label), label, capacity, theater, show, seance)
+                label = excluded.label, capacity = excluded.capacity,
+                member_price = excluded.member_price, regular_price = excluded.regular_price
+        """, [(category_key(label), label, capacity, *prices.get((theater, show, seance, label), (None, None)), theater, show, seance)
               for theater, show, seance, label, capacity in inventory])
 
 
 def create_event(
     theater: str, show: str, seance: str, ends_at: int, capacities: dict[str, int], admin_id: int,
     path: Path = DATABASE, *, files: dict[str, list[dict]] | None = None,
+    prices: dict[str, tuple[int, int]] | None = None,
 ) -> int | None:
     if files is not None and (
         files.keys() != capacities.keys() or any(len(files[label]) != count for label, count in capacities.items())
     ):
         raise ValueError("Для каждой категории нужен один файл на билет.")
+    prices = prices or {}
+    if prices and prices.keys() != capacities.keys():
+        raise ValueError("Укажите две цены для каждой категории.")
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("PRAGMA foreign_keys = ON")
         event = connection.execute("""
@@ -289,9 +376,10 @@ def create_event(
             return None
         number = event[0]
         connection.executemany("""
-            INSERT INTO performance_categories (performance_id, category_key, label, capacity)
-            VALUES (?, ?, ?, ?)
-        """, [(number, category_key(label), label, capacity) for label, capacity in capacities.items()])
+            INSERT INTO performance_categories (performance_id, category_key, label, capacity, member_price, regular_price)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, [(number, category_key(label), label, capacity, *prices.get(label, (None, None)))
+              for label, capacity in capacities.items()])
         if files is not None:
             connection.executemany("""
                 INSERT INTO ticket_files (performance_id, category_key, file_id, unique_id, kind)

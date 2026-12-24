@@ -4,6 +4,7 @@ import logging
 import sqlite3
 from contextlib import suppress
 from datetime import datetime, timezone
+from os import environ
 from pathlib import Path
 from time import time
 from uuid import uuid4
@@ -13,29 +14,32 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import BotCommand, BotCommandScopeChat, CallbackQuery, Message
+from aiogram.types import BotCommand, BotCommandScopeChat, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from aiogram.utils.token import TokenValidationError
 
 from admin import router as admin_router
 from archive import archive_expired, archive_lock
-from catalog import category_key
+from catalog import category_key, category_name
 from database import (
-    MAX_TICKETS, PROJECT, InsufficientTickets, PerformanceUnavailable, available_tickets, closed_performances,
+    MAX_TICKETS, PROJECT, InsufficientTickets, MembershipRequired, PerformanceUnavailable, available_tickets, closed_performances,
     expire_payments, initialize, managed_sessions, submit, sync_inventory, sync_performances,
+    membership_status, record_membership, seat_prices,
 )
 from event_creation import CREATE_EVENT
 from student import router as student_router
 from support import student_router as link_support_router
-from ui import APPLY, CANCEL, MY_REQUESTS, REAPPLY, keyboard, summary
+from test_storage import test_lock, test_mode
+from ui import APPLY, CANCEL, MEMBERSHIP, MY_REQUESTS, REAPPLY, keyboard, summary
 
 SKIP = "Без пожеланий"
 CONFIRM = "Подтвердить заявку"
-CONFIRM_MEMBERSHIP = "Подтверждаю членство"
+MAIN_MENU = keyboard(APPLY, MY_REQUESTS, MEMBERSHIP)
 MAX_NOTES = 400
 PUBLIC_COMMANDS = [
     BotCommand(command="start", description="Открыть главное меню"),
     BotCommand(command="help", description="Показать список команд"),
     BotCommand(command="my", description="Посмотреть свои заявки"),
+    BotCommand(command="membership", description="Указать или посмотреть статус в профсоюзе"),
     BotCommand(command="myapproved", description="Посмотреть свои одобренные заявки"),
     BotCommand(command="link", description="Сообщить о проблеме со ссылкой"),
     BotCommand(command="ask", description="Задать вопрос по заявке"),
@@ -57,7 +61,6 @@ router.message.filter(F.chat.type == "private")
 
 
 class Application(StatesGroup):
-    membership = State()
     theater = State()
     show = State()
     performance = State()
@@ -103,6 +106,17 @@ def valid_catalog(branch: object, depth: int = 3) -> bool:
             return False
         if len({category_key(label) for label in categories}) != len(categories):
             return False
+        if isinstance(branch, dict) and "prices" in branch:
+            prices = branch["prices"]
+            if (
+                "capacity" not in branch or not isinstance(prices, dict) or prices.keys() != set(categories)
+                or not all(
+                    isinstance(pair, list) and len(pair) == 2
+                    and all(type(price) is int and 0 <= price <= 1_000_000_000 for price in pair)
+                    for pair in prices.values()
+                )
+            ):
+                return False
         if isinstance(branch, dict) and "capacity" in branch:
             slots = branch["capacity"]
             return isinstance(slots, dict) and slots.keys() == set(categories) and all(
@@ -173,7 +187,35 @@ async def register_commands(bot: Bot, admin_ids: set[int]) -> None:
 @router.message(CommandStart())
 async def start(message: Message, state: FSMContext) -> None:
     await state.clear()
-    await message.answer("Здесь можно подать заявку на билеты.", reply_markup=keyboard(APPLY, MY_REQUESTS))
+    await message.answer("Здесь можно подать заявку на билеты.", reply_markup=MAIN_MENU)
+
+
+def membership_label(member: bool) -> str:
+    return "Член профсоюза" if member else "Не член профсоюза"
+
+
+@router.message(Command("membership"))
+@router.message(StateFilter(None), F.text == MEMBERSHIP)
+async def show_membership(message: Message) -> None:
+    status = membership_status(message.chat.id)
+    if status is not None:
+        await message.answer(f"Ваш статус — {membership_label(status)}.")
+        return
+    buttons = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=membership_label(True), callback_data="membership:yes")],
+        [InlineKeyboardButton(text=membership_label(False), callback_data="membership:no")],
+    ])
+    await message.answer("Укажите статус один раз. Пока он сохраняется со слов студента.", reply_markup=buttons)
+
+
+@router.callback_query(F.message.chat.type == "private", F.data.in_({"membership:yes", "membership:no"}))
+async def set_membership(callback: CallbackQuery) -> None:
+    chat_id = callback.from_user.id
+    changed = record_membership(chat_id, callback.data == "membership:yes")
+    status = membership_status(chat_id)
+    await callback.answer("Статус сохранён." if changed else "Статус уже выбран.")
+    if isinstance(callback.message, Message):
+        await callback.message.answer(f"Ваш статус — {membership_label(status)}.", reply_markup=MAIN_MENU)
 
 
 @router.message(Command("myid"))
@@ -210,21 +252,15 @@ async def restricted_action(callback: CallbackQuery) -> None:
 @router.message(F.text == CANCEL)
 async def cancel(message: Message, state: FSMContext) -> None:
     await state.clear()
-    await message.answer("Текущее действие отменено.", reply_markup=keyboard(APPLY, MY_REQUESTS))
+    await message.answer("Текущее действие отменено.", reply_markup=MAIN_MENU)
 
 
 @router.message(StateFilter(None), F.text == APPLY)
-async def begin_application(message: Message, state: FSMContext) -> None:
-    await state.set_data({"submission_id": uuid4().hex})
-    await state.set_state(Application.membership)
-    await message.answer(
-        "Подтвердите членство в профсоюзе. Это тестовый шаг, отметка сохраняется со слов студента.",
-        reply_markup=keyboard(CONFIRM_MEMBERSHIP, CANCEL),
-    )
-
-
-@router.message(Application.membership, F.text == CONFIRM_MEMBERSHIP)
-async def choose_theater(message: Message, state: FSMContext, catalog: dict) -> None:
+async def begin_application(message: Message, state: FSMContext, catalog: dict) -> None:
+    member = membership_status(message.chat.id)
+    if member is None:
+        await message.answer("Сначала выберите статус в разделе «Профсоюз» или через /membership.", reply_markup=MAIN_MENU)
+        return
     catalog = current_catalog(catalog)
     closed = closed_performances()
     theaters = [
@@ -233,23 +269,18 @@ async def choose_theater(message: Message, state: FSMContext, catalog: dict) -> 
     ]
     if not theaters:
         await state.clear()
-        await message.answer("Сейчас в афише нет предстоящих сеансов.", reply_markup=keyboard(APPLY, MY_REQUESTS))
+        await message.answer("Сейчас в афише нет предстоящих сеансов.", reply_markup=MAIN_MENU)
         return
-    await state.update_data(membership_confirmed=True)
+    await state.set_data({"submission_id": uuid4().hex, "member": member})
     await state.set_state(Application.theater)
     await message.answer("Выберите театр.", reply_markup=keyboard(*theaters, CANCEL))
 
 
-@router.message(Application.membership)
-async def remind_membership(message: Message) -> None:
-    await message.answer("Выберите «Подтверждаю членство» или «Отменить заполнение».")
-
-
 @router.callback_query(F.data == REAPPLY, F.message.chat.type == "private")
-async def apply_again(callback: CallbackQuery, state: FSMContext) -> None:
+async def apply_again(callback: CallbackQuery, state: FSMContext, catalog: dict) -> None:
     await callback.answer()
     if isinstance(callback.message, Message):
-        await begin_application(callback.message, state)
+        await begin_application(callback.message, state, catalog)
 
 
 @router.message(Application.theater)
@@ -305,22 +336,28 @@ async def choose_category(message: Message, state: FSMContext, catalog: dict, de
     if not offered:
         await message.answer("Свободных билетов на этот сеанс пока нет. Выберите другой сеанс.")
         return
-    await state.update_data(performance=performance, ends_at=end, categories=categories)
+    prices = seat_prices((theater, show, performance), draft["member"])
+    options = {
+        f"{category_name(category)} · {prices[category_key(category)]} ₽"
+        if category_key(category) in prices else category: category
+        for category in offered
+    }
+    await state.update_data(performance=performance, ends_at=end, options=options, prices=prices)
     await state.set_state(Application.category)
     prompt = "Выберите категорию мест. Наличие билетов уточняется при обработке заявки."
     if demo_catalog and theater in catalog and show in catalog[theater] and performance in catalog[theater][show]:
         prompt += "\nЦены демонстрационные."
-    availability = [f"{category} — доступно {stock[category]}" for category in offered if stock[category] is not None]
+    availability = [f"{label} — доступно {stock[category]}" for label, category in options.items() if stock[category] is not None]
     if availability:
         prompt += "\n\n" + "\n".join(availability)
-    await message.answer(prompt, reply_markup=keyboard(*offered, CANCEL))
+    await message.answer(prompt, reply_markup=keyboard(*options, CANCEL))
 
 
 @router.message(Application.category)
 async def choose_quantity(message: Message, state: FSMContext) -> None:
     draft = await state.get_data()
-    category = message.text
-    if category not in draft["categories"]:
+    category = draft["options"].get(message.text)
+    if category is None:
         await message.answer("Выберите категорию кнопкой.")
         return
     seance = draft["theater"], draft["show"], draft["performance"]
@@ -329,7 +366,7 @@ async def choose_quantity(message: Message, state: FSMContext) -> None:
         await message.answer("Эта категория уже распродана. Выберите другую категорию или начните заново через /start.")
         return
     maximum = MAX_TICKETS if remaining is None else min(remaining, MAX_TICKETS)
-    await state.update_data(category=category)
+    await state.update_data(category=category, unit_price=draft["prices"].get(category_key(category)))
     await state.set_state(Application.quantity)
     await message.answer(
         f"Сколько билетов нужно? Введите число от 1 до {maximum}.",
@@ -346,7 +383,7 @@ async def ask_notes(message: Message, state: FSMContext) -> None:
     if remaining == 0:
         await state.set_state(Application.category)
         await message.answer("Эта категория распродана. Выберите другую.",
-                             reply_markup=keyboard(*(label for label in draft["categories"] if label != category), CANCEL))
+                             reply_markup=keyboard(*(label for label, value in draft["options"].items() if value != category), CANCEL))
         return
     maximum = MAX_TICKETS if remaining is None else min(remaining, MAX_TICKETS)
     try:
@@ -387,6 +424,10 @@ async def save_application(message: Message, state: FSMContext) -> None:
         draft.update(display_name=message.from_user.full_name, username=message.from_user.username)
     try:
         number = submit(message.chat.id, draft)
+    except MembershipRequired:
+        await state.clear()
+        await message.answer("Укажите статус в разделе «Профсоюз» и подайте заявку снова.", reply_markup=MAIN_MENU)
+        return
     except InsufficientTickets as error:
         if error.remaining:
             maximum = min(error.remaining, MAX_TICKETS)
@@ -397,14 +438,14 @@ async def save_application(message: Message, state: FSMContext) -> None:
             )
         else:
             await state.set_state(Application.category)
-            await message.answer("Эта категория распродана. Выберите другую.", reply_markup=keyboard(*draft["categories"], CANCEL))
+            await message.answer("Эта категория распродана. Выберите другую.", reply_markup=keyboard(*draft["options"], CANCEL))
         return
     except PerformanceUnavailable:
         await state.clear()
         await message.answer("Этот сеанс закрыт. Выберите другой.", reply_markup=keyboard(APPLY, MY_REQUESTS))
         return
     await message.answer(
-        f"Заявка #{number} получена и ждёт обработки.", reply_markup=keyboard(APPLY, MY_REQUESTS)
+        f"Заявка #{number} получена и ждёт обработки.", reply_markup=MAIN_MENU
     )
     await state.clear()
 
@@ -416,7 +457,7 @@ async def remind_to_confirm(message: Message) -> None:
 
 @router.message()
 async def unknown(message: Message) -> None:
-    await message.answer("Чтобы открыть меню, отправьте /start.", reply_markup=keyboard(APPLY, MY_REQUESTS))
+    await message.answer("Чтобы открыть меню, отправьте /start.", reply_markup=MAIN_MENU)
 
 
 async def main() -> None:
@@ -424,13 +465,19 @@ async def main() -> None:
     try:
         config = read_json(PROJECT / "config.local.json")
         token = config.get("bot_token")
+        if test_mode():
+            testing_token = environ.get("THEATER_TEST_TOKEN", "").strip()
+            production_id = token.strip().split(":", 1)[0] if isinstance(token, str) else ""
+            if not testing_token or testing_token.split(":", 1)[0] == production_id:
+                raise ValueError("В тестовом режиме нужен THEATER_TEST_TOKEN от отдельного Telegram-бота.")
+            token = testing_token
         if not isinstance(token, str) or not token.strip():
             raise ValueError("Добавьте токен в config.local.json.")
         admins = config.get("admin_ids", [])
         if not isinstance(admins, list) or any(type(value) is not int or value <= 0 for value in admins):
             raise ValueError("Поле admin_ids должно содержать список числовых Telegram ID.")
         local_catalog = PROJECT / "catalog.local.json"
-        demo_catalog = not local_catalog.exists()
+        demo_catalog = test_mode() or not local_catalog.exists()
         catalog = read_json(PROJECT / "catalog.example.json" if demo_catalog else local_catalog)
         if not valid_catalog(catalog):
             raise ValueError("Сверьте структуру афиши с catalog.example.json.")
@@ -454,7 +501,14 @@ async def main() -> None:
         for performance, session in performances.items()
         if isinstance(session, dict)
         for category, capacity in session.get("capacity", {}).items()
-    ])
+    ], prices={
+        (theater, show, performance, category): tuple(pair)
+        for theater, shows in catalog.items()
+        for show, performances in shows.items()
+        for performance, session in performances.items()
+        if isinstance(session, dict)
+        for category, pair in session.get("prices", {}).items()
+    })
     dispatcher = Dispatcher(catalog=catalog, admin_ids=set(admins), demo_catalog=demo_catalog)
     dispatcher.startup.register(register_commands)
     dispatcher.include_router(admin_router)
@@ -471,4 +525,8 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    if test_mode():
+        with test_lock():
+            asyncio.run(main())
+    else:
+        asyncio.run(main())

@@ -108,8 +108,9 @@ async def show_request(message: Message, number: int) -> None:
         return
     status = request["status"]
     text = f"Заявка #{number} {STATUS_LABELS[status]}.\n\n{summary(request)}"
-    if request["membership_confirmed"]:
-        text += "\nЧленство в профсоюзе — студент отметил в анкете. Проверка пока тестовая."
+    if request["membership_confirmed"] is not None:
+        member = "член профсоюза" if request["membership_confirmed"] else "не член профсоюза"
+        text += f"\nСтатус — {member} (со слов студента)."
     buttons = []
     if status == "new":
         buttons = [[button(label, number, action)] for action, label in ACTION_LABELS.items()]
@@ -325,7 +326,9 @@ async def start_review(callback: CallbackQuery, callback_data: RequestAction, st
         await show_request(callback.message, number)
         return
     action = callback_data.action
-    await state.set_data({"number": number, "action": action})
+    await state.set_data({
+        "number": number, "action": action, "unit_price": request["unit_price"], "quantity": request["quantity"],
+    })
     if action == "accepted":
         await state.set_state(Review.payment_link)
         await callback.message.answer(

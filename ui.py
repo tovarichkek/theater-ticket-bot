@@ -2,9 +2,11 @@ from urllib.parse import urlsplit
 
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, Message, ReplyKeyboardMarkup
+from catalog import category_name
 
 APPLY = "Подать заявку на билеты"
 MY_REQUESTS = "Мои заявки"
+MEMBERSHIP = "Профсоюз"
 CANCEL = "Отменить заполнение"
 REAPPLY = "apply_again"
 PAGE_SIZE = 8
@@ -38,21 +40,29 @@ def keyboard(*labels: str) -> ReplyKeyboardMarkup:
 
 
 def summary(draft) -> str:
-    return (
+    price = draft["unit_price"] if "unit_price" in draft.keys() else None
+    category = category_name(draft["category"]) if price is not None else draft["category"]
+    text = (
         f"{draft['theater']} · {draft['show']}\n"
-        f"{draft['performance']} · {draft['category']}\n"
+        f"{draft['performance']} · {category}\n"
         f"Билетов — {draft['quantity']}\n"
         f"Пожелания — {draft['notes'] or 'нет'}"
     )
+    if price is not None:
+        text += f"\nЦена за билет — {price} ₽. Итого — {price * draft['quantity']} ₽."
+    return text
 
 
 def result_text(request) -> str:
     if request["status"] == "rejected":
         return f"Вашу заявку отклонили по следующей причине: {request['comment']}"
     if request["status"] == "awaiting_payment":
+        amount = ""
+        if "unit_price" in request.keys() and request["unit_price"] is not None:
+            amount = f"Сумма — {request['unit_price'] * request['quantity']} ₽.\n"
         return (
             f"Для заявки #{request['id']} забронированы билеты.\n\n"
-            f"{request['comment']}\n\nСсылка на покупку\n{request['payment_link']}\n\n"
+            f"{request['comment']}\n\n{amount}Ссылка на покупку\n{request['payment_link']}\n\n"
             "Тестовый режим. Для имитации ответа платёжного сервиса нажмите кнопку ниже."
         )
     text = f"Заявка #{request['id']} {STATUS_LABELS[request['status']]}.\n\n{request['comment']}"

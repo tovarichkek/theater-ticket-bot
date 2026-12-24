@@ -9,6 +9,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from archive import archive_transaction
 from database import ARCHIVE, DATABASE, PROJECT
+from test_storage import test_mode
 
 
 def snapshot_database(source: Path, target: Path) -> None:
@@ -56,7 +57,7 @@ def create_bundle(source: Path, archive: Path, directory: Path) -> Path:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Создать резервную копию SQLite")
-    parser.add_argument("directory", nargs="?", type=Path, default=PROJECT / "backups")
+    parser.add_argument("directory", nargs="?", type=Path, default=PROJECT / ("test-backups" if test_mode() else "backups"))
     parser.add_argument("--database", type=Path, help="Скопировать только указанный файл SQLite")
     arguments = parser.parse_args()
     if arguments.database:

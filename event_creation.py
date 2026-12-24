@@ -82,36 +82,41 @@ async def record_end(message: Message, state: FSMContext) -> None:
     await state.update_data(ends_at=int(end.timestamp()), end_label=end.isoformat(timespec="minutes"))
     await state.set_state(EventDraft.capacities)
     await message.answer(
-        "Укажите категории и общее число билетов. Каждая категория с новой строки.\n\n"
-        "Партер | 12\nБалкон | 8"
+        "Укажите категорию, запас, цену для члена и цену для остальных в рублях. Каждая категория с новой строки.\n\n"
+        "Партер | 12 | 1500 | 2000\nБалкон | 8 | 900 | 1200"
     )
 
 
-def parse_capacities(text: str) -> dict[str, int]:
+def parse_capacities(text: str) -> tuple[dict[str, int], dict[str, tuple[int, int]]]:
     lines = [line for line in text.splitlines() if line.strip()]
     if not 1 <= len(lines) <= 20:
         raise ValueError
     capacities = {}
+    prices = {}
     keys = set()
     for line in lines:
-        label, amount = (part.strip() for part in line.rsplit("|", 1))
+        label, amount, member, regular = (part.strip() for part in line.rsplit("|", 3))
         capacity = int(amount)
+        member_price, regular_price = int(member), int(regular)
         key = category_key(label)
         if not 1 <= len(label) <= 100 or label == CANCEL or not key or key in keys or not 1 <= capacity <= 10000:
             raise ValueError
+        if not all(0 <= price <= 1_000_000_000 for price in (member_price, regular_price)):
+            raise ValueError
         capacities[label] = capacity
+        prices[label] = member_price, regular_price
         keys.add(key)
-    return capacities
+    return capacities, prices
 
 
 @router.message(EventDraft.capacities, plain_input)
 async def record_capacities(message: Message, state: FSMContext) -> None:
     try:
-        capacities = parse_capacities(message.text)
+        capacities, prices = parse_capacities(message.text)
     except ValueError:
-        await message.answer("Введите до 20 разных категорий в формате «Партер | 12». Количество от 1 до 10000.")
+        await message.answer("Введите до 20 категорий в формате «Партер | 12 | 1500 | 2000». Цены в целых рублях.")
         return
-    draft = await state.update_data(capacities=capacities, files={label: [] for label in capacities}, category_index=0)
+    draft = await state.update_data(capacities=capacities, prices=prices, files={label: [] for label in capacities}, category_index=0)
     await state.set_state(EventDraft.tickets)
     await prompt_files(message, draft)
 
@@ -168,8 +173,10 @@ async def next_ticket_category(message: Message, state: FSMContext) -> None:
         await prompt_files(message, await state.update_data(category_index=index + 1))
         return
     await state.set_state(EventDraft.confirm)
-    places = "\n".join(f"{label} — {count} бил., файлов {len(draft['files'][label])}"
-                       for label, count in draft["capacities"].items())
+    places = "\n".join(
+        f"{label} — {count} бил., цены {draft['prices'][label][0]} ₽ для членов и {draft['prices'][label][1]} ₽ для остальных"
+        for label, count in draft["capacities"].items()
+    )
     await message.answer(
         f"{draft['theater']}\n{draft['show']} · {draft['seance']}\n"
         f"Окончание — {draft['end_label']}\n\n{places}",
@@ -187,7 +194,7 @@ async def confirm_event(message: Message, state: FSMContext) -> None:
     try:
         result = create_event(
             draft["theater"], draft["show"], draft["seance"], draft["ends_at"], draft["capacities"],
-            message.from_user.id, files=draft["files"],
+            message.from_user.id, files=draft["files"], prices=draft["prices"],
         )
     except sqlite3.IntegrityError:
         await state.clear()
