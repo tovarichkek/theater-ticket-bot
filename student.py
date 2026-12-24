@@ -5,10 +5,13 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from pydantic import Field
 
 from archive import archive_lock
-from database import cancel_request, get_request, is_current_approval, student_requests
+from database import cancel_request, get_request, is_current_approval, respond_to_tariff, student_requests
 from support_store import can_replace_link, latest_cases
+from tariffs import has_tariffs, saved_tariff_review
 from tickets import deliver_tickets, order_tickets
-from ui import MY_REQUESTS, PAGE_SIZE, STATUS_LABELS, attendee_lines, page_markup, page_title, summary, update_card
+from ui import (
+    MY_REQUESTS, PAGE_SIZE, STATUS_LABELS, attendee_lines, attendee_tariff_lines, page_markup, page_title, summary, update_card,
+)
 
 router = Router()
 router.message.filter(F.chat.type == "private")
@@ -29,6 +32,14 @@ def button(label: str, view: str, number: int = 0, page: int = 0) -> InlineKeybo
 
 def approval_shortcut() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[button("Мои одобренные заявки", "approved_notice")]])
+
+
+def tariff_choice(request) -> list[list[InlineKeyboardButton]]:
+    number, version = request["id"], request["tariff_version"]
+    return [
+        [button("Согласен с новой ценой", "accept_tariff", number, version)],
+        [button("Отозвать заявку", "decline_tariff", number, version)],
+    ]
 
 
 
@@ -103,11 +114,16 @@ async def open_request(callback: CallbackQuery, callback_data: StudentView) -> N
     else:
         status = request["status"]
         text = f"Заявка #{request['id']} {STATUS_LABELS[status]}.\n\n{summary(request)}"
-        visitors = attendee_lines(request)
+        visitors = attendee_tariff_lines(request) if has_tariffs(request) else attendee_lines(request)
         if visitors:
             text += "\n\nПосетители и группы\n" + "\n".join(visitors)
         if status == "new":
             rows.insert(0, [button("Отозвать заявку", "cancel", request["id"])])
+        elif status == "awaiting_tariff":
+            rows = tariff_choice(request) + rows
+            review = saved_tariff_review(request)
+            if review and review["comment"]:
+                text += f"\n\nКомментарий к новой цене\n{review['comment']}"
         if request["comment"]:
             text += f"\n\nКомментарий к заявке\n{request['comment']}"
         if request["link"]:
@@ -125,6 +141,22 @@ async def open_request(callback: CallbackQuery, callback_data: StudentView) -> N
                 if case["answer"] else f"\n\n{subject} #{case['id']} ждёт ответа."
             )
     await update_card(callback, text, InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@router.callback_query(StudentView.filter(F.view.in_({"accept_tariff", "decline_tariff"})))
+async def review_tariff_offer(callback: CallbackQuery, callback_data: StudentView) -> None:
+    number = callback_data.number
+    accepted = callback_data.view == "accept_tariff"
+    async with archive_lock:
+        saved = respond_to_tariff(number, callback.from_user.id, callback_data.page, accepted)
+    if not saved:
+        await callback.answer("Это предложение уже недоступно. Откройте «Мои заявки».", show_alert=True)
+        return
+    text = (
+        f"Новая цена по заявке #{number} подтверждена. Заявка вернулась в очередь на одобрение."
+        if accepted else f"Заявка #{number} отозвана."
+    )
+    await update_card(callback, text, InlineKeyboardMarkup(inline_keyboard=[[button("Мои заявки", "list")]]))
 
 
 @router.callback_query(StudentView.filter(F.view == "demo_payment"))

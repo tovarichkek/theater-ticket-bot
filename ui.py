@@ -1,13 +1,12 @@
-import json
 from urllib.parse import urlsplit
 
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, Message, ReplyKeyboardMarkup
 from catalog import category_name
+from tariffs import attendees, has_tariffs, requested_discounts, requested_total, saved_tariff_review, tariff_total
 
 APPLY = "Подать заявку на билеты"
 MY_REQUESTS = "Мои заявки"
-MEMBERSHIP = "Профком"
 SUBSCRIPTIONS = "Рассылки"
 VIEW_QUEUE = "Посмотреть заявки"
 VIEW_SUPPORT = "Вопросы по заявкам"
@@ -17,6 +16,7 @@ REAPPLY = "apply_again"
 PAGE_SIZE = 8
 STATUS_LABELS = {
     "new": "ждёт обработки",
+    "awaiting_tariff": "ждёт согласия с ценой",
     "accepted": "принята",
     "rejected": "отклонена",
     "removed": "закрыта",
@@ -42,7 +42,7 @@ def keyboard(*labels: str) -> ReplyKeyboardMarkup:
     )
 
 
-MAIN_MENU = keyboard(APPLY, MY_REQUESTS, MEMBERSHIP, SUBSCRIPTIONS)
+MAIN_MENU = keyboard(APPLY, MY_REQUESTS, SUBSCRIPTIONS)
 ADMIN_MENU = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text=VIEW_QUEUE), KeyboardButton(text=VIEW_SUPPORT)],
@@ -53,36 +53,71 @@ ADMIN_MENU = ReplyKeyboardMarkup(
 )
 
 
-def membership_label(member: bool) -> str:
-    return "член профкома" if member else "не член профкома"
-
-
 def attendee_lines(request) -> list[str]:
-    attendees = request["attendees"] if "attendees" in request.keys() else json.loads(request["attendees_json"])
-    return [f"{name} · {group}" for name, group in attendees]
+    return [f"{name} · {group}" for name, group, _ in attendees(request)]
 
 
-def summary(draft) -> str:
+def attendee_tariff_lines(request, checked: list[int] | None = None) -> list[str]:
+    review = saved_tariff_review(request)
+    if checked is None and review is not None:
+        checked = review["confirmed"]
+    discounted = set(requested_discounts(request) if checked is None else checked)
+    lines = []
+    for index, name in enumerate(attendee_lines(request), 1):
+        if index in discounted:
+            description = "запрошена льгота" if checked is None else "льгота подтверждена"
+            price = request["member_price"]
+        else:
+            description = "обычный тариф"
+            price = request["regular_price"]
+        lines.append(f"{index}. {name} — {description}, {price} ₽")
+    return lines
+
+
+def summary(draft, checked: list[int] | None = None) -> str:
     price = draft["unit_price"] if "unit_price" in draft.keys() else None
-    category = category_name(draft["category"]) if price is not None else draft["category"]
+    priced = has_tariffs(draft)
+    category = category_name(draft["category"]) if priced or price is not None else draft["category"]
     text = (
         f"{draft['theater']} · {draft['show']}\n"
         f"{draft['performance']} · {category}\n"
         f"Билетов — {draft['quantity']}\n"
         f"Пожелания — {draft['notes'] or 'нет'}"
     )
-    if price is not None:
+    if priced:
+        review = saved_tariff_review(draft)
+        if checked is None and review is not None:
+            checked = review["confirmed"]
+        if checked is None:
+            text += f"\nПредварительный итог — {requested_total(draft)} ₽."
+        else:
+            text += f"\nИтого — {tariff_total(draft, checked)} ₽."
+    elif price is not None:
         text += f"\nЦена за билет — {price} ₽. Итого — {price * draft['quantity']} ₽."
     return text
 
 
-def result_text(request) -> str:
+def tariff_offer_text(request, checked: list[int], comment: str = "") -> str:
+    lines = attendee_tariff_lines(request, checked)
+    text = (
+        f"После проверки льгот изменилась цена по заявке #{request['id']}.\n"
+        f"{request['theater']} · {request['show']} · {request['performance']}\n\n"
+        f"Предварительно — {requested_total(request)} ₽. По итогам сверки — {tariff_total(request, checked)} ₽."
+    )
+    if lines:
+        text += "\n\n" + "\n".join(lines)
+    if comment:
+        text += f"\n\n{comment}"
+    return text + "\n\nПодтвердите новую цену или отзовите заявку."
+
+
+def result_text(request, checked: list[int] | None = None) -> str:
     if request["status"] == "rejected":
         return (
             f"Заявка #{request['id']}\n\n{summary(request)}\n\n"
             f"Вашу заявку отклонили по следующей причине: {request['comment']}"
         )
-    text = f"Заявка #{request['id']} одобрена.\n\n{summary(request)}"
+    text = f"Заявка #{request['id']} одобрена.\n\n{summary(request, checked)}"
     if request["comment"]:
         text += f"\n\n{request['comment']}"
     if request["link"]:

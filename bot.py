@@ -14,16 +14,15 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import BotCommand, BotCommandScopeChat, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import BotCommand, BotCommandScopeChat, CallbackQuery, Message
 from aiogram.utils.token import TokenValidationError
 
 from admin import router as admin_router
 from archive import archive_expired, archive_lock
 from catalog import category_key, category_name
 from database import (
-    MAX_TICKETS, PROJECT, InsufficientTickets, MembershipRequired, PerformanceUnavailable, available_tickets, closed_performances,
-    catalog_import_enabled, event_details, initialize, managed_sessions, submit, sync_inventory, sync_performances,
-    membership_status, record_membership, seat_prices,
+    MAX_TICKETS, PROJECT, InsufficientTickets, PerformanceUnavailable, available_tickets, closed_performances,
+    catalog_import_enabled, event_details, initialize, managed_sessions, seat_prices, submit, sync_inventory, sync_performances,
 )
 from event_creation import CREATE_EVENT
 from event_info import event_time, send_event_card
@@ -31,10 +30,10 @@ from notifications import notification_loop, router as notifications_router, sub
 from report_handlers import router as report_router
 from student import router as student_router
 from support import student_router as link_support_router
+from tariffs import has_tariffs
 from test_storage import test_lock, test_mode
 from ui import (
-    ADMIN_MENU, APPLY, CANCEL, MAIN_MENU, MEMBERSHIP, MY_REQUESTS, REAPPLY, attendee_lines, keyboard,
-    membership_label, summary,
+    ADMIN_MENU, APPLY, CANCEL, MAIN_MENU, MY_REQUESTS, REAPPLY, attendee_lines, attendee_tariff_lines, keyboard, summary,
 )
 
 SKIP = "Без пожеланий"
@@ -44,7 +43,6 @@ PUBLIC_COMMANDS = [
     BotCommand(command="start", description="Открыть главное меню"),
     BotCommand(command="help", description="Показать список команд"),
     BotCommand(command="my", description="Посмотреть свои заявки"),
-    BotCommand(command="membership", description="Указать или посмотреть статус в профкоме"),
     BotCommand(command="myapproved", description="Посмотреть свои одобренные заявки"),
     BotCommand(command="link", description="Сообщить о проблеме со ссылкой"),
     BotCommand(command="ask", description="Задать вопрос по заявке"),
@@ -201,28 +199,9 @@ async def start(message: Message, state: FSMContext, admin_ids: set[int]) -> Non
     await message.answer(text, reply_markup=ADMIN_MENU if is_admin else MAIN_MENU)
 
 
-@router.message(Command("membership"))
-@router.message(StateFilter(None), F.text == MEMBERSHIP)
-async def show_membership(message: Message) -> None:
-    status = membership_status(message.chat.id)
-    if status is not None:
-        await message.answer(f"Ваш статус — {membership_label(status)}.")
-        return
-    buttons = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=membership_label(True).capitalize(), callback_data="membership:yes")],
-        [InlineKeyboardButton(text=membership_label(False).capitalize(), callback_data="membership:no")],
-    ])
-    await message.answer("Укажите статус один раз. Пока он сохраняется со слов студента.", reply_markup=buttons)
-
-
 @router.callback_query(F.message.chat.type == "private", F.data.in_({"membership:yes", "membership:no"}))
-async def set_membership(callback: CallbackQuery) -> None:
-    chat_id = callback.from_user.id
-    changed = record_membership(chat_id, callback.data == "membership:yes")
-    status = membership_status(chat_id)
-    await callback.answer("Статус сохранён." if changed else "Статус уже выбран.")
-    if isinstance(callback.message, Message):
-        await callback.message.answer(f"Ваш статус — {membership_label(status)}.", reply_markup=MAIN_MENU)
+async def outdated_membership(callback: CallbackQuery) -> None:
+    await callback.answer("Льготу проверяют при рассмотрении заявки.", show_alert=True)
 
 
 @router.message(Command("help"))
@@ -263,10 +242,6 @@ async def cancel(message: Message, state: FSMContext, admin_ids: set[int]) -> No
 
 @router.message(StateFilter(None), F.text == APPLY)
 async def begin_application(message: Message, state: FSMContext, catalog: dict) -> None:
-    member = membership_status(message.chat.id)
-    if member is None:
-        await message.answer("Сначала выберите статус в разделе «Профком» или через /membership.", reply_markup=MAIN_MENU)
-        return
     catalog = current_catalog(catalog)
     closed = closed_performances()
     theaters = [
@@ -277,7 +252,7 @@ async def begin_application(message: Message, state: FSMContext, catalog: dict) 
         await state.clear()
         await message.answer("Сейчас в афише нет предстоящих мероприятий.", reply_markup=MAIN_MENU)
         return
-    await state.set_data({"submission_id": uuid4().hex, "member": member})
+    await state.set_data({"submission_id": uuid4().hex})
     await state.set_state(Application.theater)
     await message.answer("Выберите театр.", reply_markup=keyboard(*theaters, CANCEL))
 
@@ -351,10 +326,9 @@ async def choose_category(message: Message, state: FSMContext, catalog: dict, de
     if not offered:
         await message.answer("Свободных билетов на этот сеанс пока нет. Выберите другой сеанс.")
         return
-    prices = seat_prices((theater, show, performance), draft["member"])
+    prices = seat_prices((theater, show, performance))
     options = {
-        f"{category_name(category)} · {prices[category_key(category)]} ₽"
-        if category_key(category) in prices else category: category
+        category_name(category) if category_key(category) in prices else category: category
         for category in offered
     }
     await state.update_data(performance=performance, ends_at=end, options=options, prices=prices)
@@ -362,9 +336,14 @@ async def choose_category(message: Message, state: FSMContext, catalog: dict, de
     prompt = "Выберите категорию мест. Наличие билетов уточняется при обработке заявки."
     if demo_catalog and theater in catalog and show in catalog[theater] and performance in catalog[theater][show]:
         prompt += "\nЦены демонстрационные."
-    availability = [f"{label} — доступно {stock[category]}" for label, category in options.items() if stock[category] is not None]
-    if availability:
-        prompt += "\n\n" + "\n".join(availability)
+    for label, category in options.items():
+        line = label
+        if (pair := prices.get(category_key(category))) is not None:
+            member_price, regular_price = pair
+            line += f" · профком {member_price} ₽ · обычный {regular_price} ₽"
+        if stock[category] is not None:
+            line += f" · доступно {stock[category]}"
+        prompt += "\n" + line
     await message.answer(prompt, reply_markup=keyboard(*options, CANCEL))
 
 
@@ -381,7 +360,8 @@ async def choose_quantity(message: Message, state: FSMContext) -> None:
         await message.answer("Эта категория уже распродана. Выберите другую категорию или начните заново через /start.")
         return
     maximum = MAX_TICKETS if remaining is None else min(remaining, MAX_TICKETS)
-    await state.update_data(category=category, unit_price=draft["prices"].get(category_key(category)))
+    member_price, regular_price = draft["prices"].get(category_key(category), (None, None))
+    await state.update_data(category=category, member_price=member_price, regular_price=regular_price)
     await state.set_state(Application.quantity)
     await message.answer(
         f"Сколько билетов нужно? Введите число от 1 до {maximum}.",
@@ -410,29 +390,38 @@ async def ask_attendees(message: Message, state: FSMContext) -> None:
         return
     await state.update_data(quantity=quantity)
     await state.set_state(Application.attendees)
-    await message.answer(
-        f"Укажите ФИО и учебную группу для каждого из {quantity} билетов. "
-        "Один человек на строку в формате «ФИО | группа».\n\n"
-        "Иванов Иван Иванович | Б01-101\n\n"
-        "После одобрения эти данные увидят админы и администрация.",
-        reply_markup=keyboard(CANCEL),
+    prompt = (
+        f"Укажите ФИО и учебную группу для каждого билета. Нужно строк — {quantity}.\n\n"
+        "Иванов Иван Иванович | Б01-101"
     )
+    if has_tariffs(draft):
+        prompt += (
+            "\nПетрова Анна Сергеевна | Б01-102 | льгота\n\n"
+            "Добавьте «| льгота» для тех, кому нужен тариф профкома. Активист сверит таких посетителей со списком."
+        )
+    prompt += "\n\nФИО и группы увидят админы при проверке и администрация после одобрения."
+    await message.answer(prompt, reply_markup=keyboard(CANCEL))
 
 
 @router.message(Application.attendees)
 async def ask_notes(message: Message, state: FSMContext) -> None:
-    quantity = (await state.get_data())["quantity"]
+    draft = await state.get_data()
+    quantity = draft["quantity"]
+    priced = has_tariffs(draft)
     rows = [
         tuple(" ".join(part.split()) for part in line.split("|"))
         for line in (message.text or "").splitlines() if line.strip()
     ]
     if len(rows) != quantity or any(
-        len(row) != 2 or not (2 <= len(row[0].split()) and len(row[0]) <= 100 and 1 <= len(row[1]) <= 24)
+        len(row) not in (2, 3)
+        or not (2 <= len(row[0].split()) and len(row[0]) <= 100 and 1 <= len(row[1]) <= 24)
+        or (len(row) == 3 and (not priced or row[2].casefold() != "льгота"))
         for row in rows
     ):
-        await message.answer(f"Нужно строк — {quantity}. В каждой укажите ФИО и группу через «|».")
+        hint = " Для тарифа профкома добавьте «| льгота»." if priced else ""
+        await message.answer(f"Нужно строк — {quantity}. В каждой укажите ФИО и группу через «|»." + hint)
         return
-    await state.update_data(attendees=rows)
+    await state.update_data(attendees=[(row[0], row[1], len(row) == 3) for row in rows])
     await state.set_state(Application.notes)
     await message.answer(
         "Введите пожелания или нажмите «Без пожеланий».", reply_markup=keyboard(SKIP, CANCEL)
@@ -447,8 +436,9 @@ async def confirm_details(message: Message, state: FSMContext) -> None:
         return
     draft = await state.update_data(notes="" if notes == SKIP else notes)
     await state.set_state(Application.confirmation)
+    visitors = attendee_tariff_lines(draft) if has_tariffs(draft) else attendee_lines(draft)
     await message.answer(
-        f"Проверьте заявку\n\n{summary(draft)}\n\nПосетители и группы\n" + "\n".join(attendee_lines(draft)),
+        f"Проверьте заявку\n\n{summary(draft)}\n\nПосетители и группы\n" + "\n".join(visitors),
         reply_markup=keyboard(CONFIRM, CANCEL),
     )
 
@@ -464,10 +454,6 @@ async def save_application(message: Message, state: FSMContext) -> None:
         draft.update(display_name=message.from_user.full_name, username=message.from_user.username)
     try:
         number = submit(message.chat.id, draft)
-    except MembershipRequired:
-        await state.clear()
-        await message.answer("Укажите статус в разделе «Профком» и подайте заявку снова.", reply_markup=MAIN_MENU)
-        return
     except InsufficientTickets as error:
         if error.remaining:
             maximum = min(error.remaining, MAX_TICKETS)

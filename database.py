@@ -5,6 +5,7 @@ from pathlib import Path
 from time import time
 
 from catalog import category_key
+from tariffs import has_tariffs, requested_discounts, requested_total, saved_tariff_review, tariff_total
 from test_storage import TEST_DATA, test_mode
 
 PROJECT = Path(__file__).resolve().parent
@@ -22,7 +23,7 @@ class InventoryNotConfigured(ValueError):
     pass
 
 
-class MembershipRequired(ValueError):
+class InvalidTariffReview(ValueError):
     pass
 
 
@@ -34,7 +35,6 @@ class InsufficientTickets(ValueError):
 
 def initialize(path: Path = DATABASE) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    previous_members = archived_memberships(path.with_name("archive.sqlite3"))
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("""
             CREATE TABLE IF NOT EXISTS requests (
@@ -64,19 +64,18 @@ def initialize(path: Path = DATABASE) -> None:
             connection.execute("ALTER TABLE requests ADD COLUMN unit_price INTEGER")
         if "attendees_json" not in existing_columns:
             connection.execute("ALTER TABLE requests ADD COLUMN attendees_json TEXT NOT NULL DEFAULT '[]'")
+        for field, field_type in (
+            ("member_price", "INTEGER"), ("regular_price", "INTEGER"), ("tariff_review_json", "TEXT"),
+            ("tariff_version", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if field not in existing_columns:
+                connection.execute(f"ALTER TABLE requests ADD COLUMN {field} {field_type}")
         connection.execute("""
             CREATE TABLE IF NOT EXISTS membership_profiles (
                 chat_id INTEGER PRIMARY KEY,
                 member INTEGER NOT NULL CHECK (member IN (0, 1))
             )
         """)
-        connection.execute("""
-            INSERT OR IGNORE INTO membership_profiles (chat_id, member)
-            SELECT DISTINCT chat_id, 1 FROM requests WHERE membership_confirmed = 1
-        """)
-        connection.executemany(
-            "INSERT OR IGNORE INTO membership_profiles (chat_id, member) VALUES (?, 1)", previous_members,
-        )
         connection.executemany(
             "UPDATE requests SET category_key = ? WHERE id = ?",
             [(category_key(label), number) for number, label in connection.execute(
@@ -219,6 +218,16 @@ def initialize(path: Path = DATABASE) -> None:
         """)
         migrate_old_reservations(connection)
         connection.execute("""
+            UPDATE requests SET (member_price, regular_price) = (
+                SELECT categories.member_price, categories.regular_price
+                FROM performances JOIN performance_categories AS categories ON categories.performance_id = performances.id
+                WHERE performances.theater = requests.theater AND performances.show = requests.show
+                  AND performances.performance = requests.performance AND categories.category_key = requests.category_key
+                  AND categories.member_price IS NOT NULL AND categories.regular_price IS NOT NULL
+            )
+            WHERE status = 'new' AND member_price IS NULL AND unit_price IS NOT NULL
+        """)
+        connection.execute("""
             CREATE TABLE IF NOT EXISTS notification_preferences (
                 chat_id INTEGER PRIMARY KEY,
                 reminders INTEGER NOT NULL DEFAULT 1,
@@ -265,23 +274,6 @@ def migrate_old_reservations(connection: sqlite3.Connection) -> None:
     """, (int(time()),))
 
 
-def archived_memberships(archive: Path) -> list[tuple[int]]:
-    if not archive.exists():
-        return []
-    with closing(sqlite3.connect(f"{archive.resolve().as_uri()}?mode=ro", uri=True)) as connection:
-        table = connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'archived_requests'"
-        ).fetchone()
-        if table is None:
-            return []
-        return connection.execute("""
-            SELECT DISTINCT json_extract(request_json, '$.chat_id')
-            FROM archived_requests
-            WHERE json_extract(request_json, '$.membership_confirmed') = 1
-              AND json_type(request_json, '$.chat_id') = 'integer'
-        """).fetchall()
-
-
 def catalog_import_enabled(path: Path = DATABASE) -> bool:
     with closing(sqlite3.connect(path)) as connection:
         return connection.execute("SELECT 1 FROM reset_state").fetchone() is None
@@ -319,33 +311,19 @@ def available_tickets(seance: tuple, labels: list[str], path: Path = DATABASE) -
         return {label: _remaining(connection, seance, category_key(label)) for label in labels}
 
 
-def membership_status(chat_id: int, path: Path = DATABASE) -> bool | None:
-    with closing(sqlite3.connect(path)) as connection:
-        row = connection.execute("SELECT member FROM membership_profiles WHERE chat_id = ?", (chat_id,)).fetchone()
-        return bool(row[0]) if row is not None else None
-
-
-def record_membership(chat_id: int, member: bool, path: Path = DATABASE) -> bool:
-    with closing(sqlite3.connect(path)) as connection, connection:
-        result = connection.execute("""
-            INSERT INTO membership_profiles (chat_id, member) VALUES (?, ?)
-            ON CONFLICT (chat_id) DO NOTHING
-        """, (chat_id, member))
-        return bool(result.rowcount)
-
-
-def _seat_prices(connection, seance: tuple, member: bool) -> dict[str, int]:
+def _seat_prices(connection, seance: tuple) -> dict[str, tuple[int, int]]:
     rows = connection.execute("""
-        SELECT category_key, CASE WHEN ? THEN member_price ELSE regular_price END
+        SELECT category_key, member_price, regular_price
         FROM performance_categories JOIN performances ON performances.id = performance_id
         WHERE theater = ? AND show = ? AND performance = ?
-    """, (member, *seance)).fetchall()
-    return {key: price for key, price in rows if price is not None}
+          AND member_price IS NOT NULL AND regular_price IS NOT NULL
+    """, seance).fetchall()
+    return {key: (member, regular) for key, member, regular in rows}
 
 
-def seat_prices(seance: tuple, member: bool, path: Path = DATABASE) -> dict[str, int]:
+def seat_prices(seance: tuple, path: Path = DATABASE) -> dict[str, tuple[int, int]]:
     with closing(sqlite3.connect(path)) as connection:
-        return _seat_prices(connection, seance, member)
+        return _seat_prices(connection, seance)
 
 
 def submit(chat_id: int, draft: dict, path: Path = DATABASE) -> int:
@@ -372,11 +350,7 @@ def submit(chat_id: int, draft: dict, path: Path = DATABASE) -> int:
         if closed is not None or (end is not None and end <= now):
             raise PerformanceUnavailable
         key = category_key(draft["category"])
-        profile = connection.execute("SELECT member FROM membership_profiles WHERE chat_id = ?", (chat_id,)).fetchone()
-        member = profile[0] if profile is not None else None
-        price = _seat_prices(connection, seance, bool(member)).get(key)
-        if member is None and price is not None:
-            raise MembershipRequired
+        prices = _seat_prices(connection, seance).get(key, (None, None))
         remaining = _remaining(connection, seance, key)
         if remaining is not None and draft["quantity"] > remaining:
             raise InsufficientTickets(remaining)
@@ -387,12 +361,12 @@ def submit(chat_id: int, draft: dict, path: Path = DATABASE) -> int:
         connection.execute("""
             INSERT INTO requests (
                 id, submission_id, chat_id, theater, show, performance, category, quantity, notes,
-                display_name, username, membership_confirmed, category_key, unit_price, attendees_json
+                display_name, username, category_key, attendees_json, member_price, regular_price
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             number, draft["submission_id"], chat_id, *seance, draft["category"], draft["quantity"], draft["notes"],
-            draft.get("display_name"), draft.get("username"), member, key, price,
-            json.dumps(draft.get("attendees", []), ensure_ascii=False),
+            draft.get("display_name"), draft.get("username"), key,
+            json.dumps(draft.get("attendees", []), ensure_ascii=False), *prices,
         ))
         return number
 
@@ -711,12 +685,27 @@ def cancel_request(number: int, chat_id: int, path: Path = DATABASE) -> bool:
         return bool(result.rowcount)
 
 
-def reject_request(number: int, admin_id: int, comment: str, path: Path = DATABASE) -> bool:
+def respond_to_tariff(number: int, chat_id: int, version: int, accepted: bool, path: Path = DATABASE) -> bool:
+    with closing(sqlite3.connect(path)) as connection, connection:
+        result = connection.execute("""
+            UPDATE requests SET status = ?, tariff_version = tariff_version + 1
+            WHERE id = ? AND chat_id = ? AND status = 'awaiting_tariff' AND tariff_version = ?
+              AND (NOT ? OR EXISTS (
+                  SELECT 1 FROM performances
+                  WHERE theater = requests.theater AND show = requests.show AND performance = requests.performance
+                    AND closed_at IS NULL AND (ends_at IS NULL OR ends_at > ?)
+              ))
+        """, ("new" if accepted else "cancelled", number, chat_id, version, accepted, int(time())))
+        return bool(result.rowcount)
+
+
+def reject_request(number: int, admin_id: int, comment: str, path: Path = DATABASE, *, version: int = 0) -> bool:
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("PRAGMA foreign_keys = ON")
         result = connection.execute("""
-            UPDATE requests SET status = 'rejected' WHERE id = ? AND status = 'new'
-        """, (number,))
+            UPDATE requests SET status = 'rejected'
+            WHERE id = ? AND tariff_version = ? AND status IN ('new', 'awaiting_tariff')
+        """, (number, version))
         if not result.rowcount:
             return False
         connection.execute("""
@@ -727,8 +716,9 @@ def reject_request(number: int, admin_id: int, comment: str, path: Path = DATABA
 
 
 def approve_request(
-    number: int, admin_id: int, comment: str, path: Path = DATABASE
-) -> bool:
+    number: int, admin_id: int, comment: str, path: Path = DATABASE, *,
+    confirmed: list[int] | None = None, version: int = 0,
+) -> str | None:
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("PRAGMA foreign_keys = ON")
         connection.execute("BEGIN IMMEDIATE")
@@ -738,10 +728,10 @@ def approve_request(
             SELECT requests.*, performances.id AS performance_id, performances.ends_at,
                    performances.closed_at, performances.ticket_pack, performances.demo_ticket
             FROM requests LEFT JOIN performances USING (theater, show, performance)
-            WHERE requests.id = ? AND requests.status = 'new'
-        """, (number,)).fetchone()
+            WHERE requests.id = ? AND requests.status = 'new' AND requests.tariff_version = ?
+        """, (number, version)).fetchone()
         if request is None:
-            return False
+            return None
         end = request["ends_at"]
         if request["closed_at"] is not None or (end is not None and end <= now):
             raise PerformanceUnavailable
@@ -751,6 +741,19 @@ def approve_request(
             raise InventoryNotConfigured
         if request["quantity"] > remaining:
             raise InsufficientTickets(remaining)
+        review_json = request["tariff_review_json"]
+        if has_tariffs(request) and saved_tariff_review(request) is None:
+            requested = set(requested_discounts(request))
+            if (confirmed is None and requested) or not set(confirmed or []).issubset(requested):
+                raise InvalidTariffReview
+            checked = sorted(set(confirmed or []))
+            review_json = json.dumps({"confirmed": checked, "admin_id": admin_id, "comment": comment}, ensure_ascii=False)
+            if tariff_total(request, checked) > requested_total(request):
+                connection.execute("""
+                    UPDATE requests SET status = 'awaiting_tariff', tariff_review_json = ?, tariff_version = tariff_version + 1
+                    WHERE id = ?
+                """, (review_json, number))
+                return "offered"
         if request["ticket_pack"]:
             files = connection.execute("""
                 SELECT id FROM ticket_files
@@ -771,11 +774,13 @@ def approve_request(
                 (request["performance_id"], request["category_key"], DEMO_PHOTO_ID, f"demo:{number}:{index}", number, now)
                 for index in range(1, request["quantity"] + 1)
             ])
-        connection.execute("UPDATE requests SET status = 'accepted' WHERE id = ?", (number,))
+        connection.execute(
+            "UPDATE requests SET status = 'accepted', tariff_review_json = ? WHERE id = ?", (review_json, number),
+        )
         connection.execute("""
             INSERT INTO decisions (request_id, admin_id, comment) VALUES (?, ?, ?)
         """, (number, admin_id, comment))
-        return True
+        return "accepted"
 
 
 def begin_delivery(number: int, path: Path = DATABASE) -> bool:
