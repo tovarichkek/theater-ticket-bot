@@ -1,6 +1,7 @@
 import csv
 from collections import Counter
 from datetime import datetime
+from html import escape
 from io import StringIO
 
 from catalog import category_name
@@ -46,10 +47,18 @@ def approved_csv(rows) -> bytes:
     return data.getvalue().encode("utf-8-sig")
 
 
+def session_key(row) -> tuple[str, str, str]:
+    return row["theater"], row["show"], row["performance"]
+
+
+def session_heading(key: tuple[str, str, str]) -> str:
+    return " · ".join(key)
+
+
 def session_totals(rows) -> dict[tuple[str, str, str], Counter]:
     events = {}
     for row in rows:
-        key = row["theater"], row["show"], row["performance"]
+        key = session_key(row)
         events.setdefault(key, Counter())[category_name(row["category"])] += row["quantity"]
     return events
 
@@ -79,13 +88,12 @@ def report_messages(events, rows) -> list[str]:
     ]
     attendees = {}
     for row in rows:
-        key = row["theater"], row["show"], row["performance"]
-        attendees.setdefault(key, []).append(report_attendees(row))
-    for (theater, show, performance), categories in events.items():
-        lines.extend(("", f"{theater} · {show} · {performance}"))
-        lines.extend(f"{category} — {quantity}" for category, quantity in sorted(categories.items()))
-        for application in attendees[(theater, show, performance)]:
-            lines.extend(("", *application))
+        attendees.setdefault(session_key(row), []).append(report_attendees(row))
+    for key, categories in events.items():
+        lines.extend(("", f"<b>{escape(session_heading(key), quote=False)}</b>"))
+        lines.extend(f"{escape(category, quote=False)} — {quantity}" for category, quantity in sorted(categories.items()))
+        for application in attendees[key]:
+            lines.extend(("", *(escape(line, quote=False) for line in application)))
     messages = []
     text = ""
     for line in lines:

@@ -443,7 +443,7 @@ def managed_sessions(path: Path = DATABASE) -> list[sqlite3.Row]:
         connection.row_factory = sqlite3.Row
         return connection.execute("""
             SELECT performances.theater, performances.show, performances.performance,
-                   performances.ends_at, performance_categories.label
+                   performances.starts_at, performances.ends_at, performance_categories.label
             FROM performances JOIN performance_categories ON performance_id = performances.id
             WHERE created_by IS NOT NULL AND closed_at IS NULL AND ends_at > ?
             ORDER BY performances.id, performance_categories.rowid
@@ -525,12 +525,12 @@ def closed_performances(path: Path = DATABASE) -> set[tuple[str, str, str]]:
         """))
 
 
-def event_theaters(index: int, limit: int, path: Path = DATABASE):
+def event_theaters(index: int, limit: int, path: Path = DATABASE, *, include_closed: bool = False):
     return _page("""
         SELECT MIN(id) AS id, theater FROM performances
-        WHERE closed_at IS NULL AND (ends_at IS NULL OR ends_at > ?)
+        WHERE ? OR (closed_at IS NULL AND (ends_at IS NULL OR ends_at > ?))
         GROUP BY theater ORDER BY theater
-    """, (int(time()),), index, limit, path)
+    """, (include_closed, int(time())), index, limit, path)
 
 
 def events(theater_id: int, index: int, limit: int, path: Path = DATABASE):

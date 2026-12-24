@@ -13,7 +13,10 @@ from student import StudentView, application_list, owned_request
 from support_store import (
     LinkNoLongerAvailable, answer_case, can_replace_link, get_case, latest_case, open_case, open_case_shows, open_cases,
 )
-from ui import ADMIN_MENU, CANCEL, MAIN_MENU, PAGE_SIZE, VIEW_SUPPORT, keyboard, page_markup, page_title, update_card, valid_http_link
+from ui import (
+    ADMIN_MENU, CANCEL, MAIN_MENU, PAGE_SIZE, VIEW_SUPPORT, applicant_chat_button, applicant_label,
+    keyboard, page_markup, page_title, update_card, valid_http_link,
+)
 
 student_router = Router()
 student_router.message.filter(F.chat.type == "private", HasRole(Role.STUDENT))
@@ -177,16 +180,16 @@ async def show_case(callback: CallbackQuery, callback_data: SupportView, staff_i
         f"{TITLES[case['kind']]} · обращение #{case['id']} к заявке #{case['request_id']}\n"
         f"{case['theater']} · {case['show']} · {case['performance']}\n\n{case['description']}"
     )
-    text += f"\n\nКарточка заявки — /request {case['request_id']}"
+    text += f"\n\n{applicant_label(case)}\nКарточка заявки — /request {case['request_id']}"
     actions = [[button("Дать новую ссылку", "replace", case["id"])]] if case["kind"] == "link" else []
     answer_label = "Ответить без новой ссылки" if case["kind"] == "link" else "Ответить"
     navigation = [button("← Все обращения", "list")]
     if case["performance_id"] is not None:
         navigation.append(button("К спектаклю", "by_show", case["performance_id"]))
-    markup = InlineKeyboardMarkup(inline_keyboard=actions + [
-        [button(answer_label, "reply", case["id"])],
-        navigation,
-    ])
+    actions.append([button(answer_label, "reply", case["id"])])
+    if chat_button := applicant_chat_button(case):
+        actions.append([chat_button])
+    markup = InlineKeyboardMarkup(inline_keyboard=actions + [navigation])
     await update_card(callback, text, markup)
 
 
@@ -201,12 +204,14 @@ async def start_reply(callback: CallbackQuery, callback_data: SupportView, state
         return
     await callback.answer()
     if isinstance(callback.message, Message):
-        await state.set_data({"case_number": case["id"], "request_number": case["request_id"], "link": None})
+        applicant = applicant_label(case)
+        await state.set_data({
+            "case_number": case["id"], "request_number": case["request_id"], "link": None, "applicant": applicant,
+        })
         replacing = callback_data.action == "replace"
         await state.set_state(SupportReply.link if replacing else SupportReply.answer)
-        await callback.message.answer(
-            "Отправьте новую ссылку." if replacing else "Напишите ответ студенту.", reply_markup=keyboard(CANCEL)
-        )
+        prompt = "Отправьте новую ссылку." if replacing else "Напишите ответ студенту."
+        await callback.message.answer(f"{prompt}\n\n{applicant}", reply_markup=keyboard(CANCEL))
 
 
 @admin_router.message(SupportReply.link, plain_text)
@@ -215,9 +220,9 @@ async def capture_link(message: Message, state: FSMContext) -> None:
     if not valid_http_link(link):
         await message.answer("Введите одну ссылку, начинающуюся с https:// или http://.")
         return
-    await state.update_data(link=link)
+    draft = await state.update_data(link=link)
     await state.set_state(SupportReply.answer)
-    await message.answer("Напишите короткий комментарий студенту.")
+    await message.answer(f"Напишите короткий комментарий студенту.\n\n{draft['applicant']}")
 
 
 def reply_text(draft: dict) -> str:
@@ -234,7 +239,7 @@ async def capture_answer(message: Message, state: FSMContext) -> None:
     draft = await state.update_data(answer=answer)
     await state.set_state(SupportReply.confirm)
     await message.answer(
-        f"Проверьте ответ\n\n{reply_text(draft)}", reply_markup=keyboard(CONFIRM_REPLY, CANCEL),
+        f"Проверьте ответ\n{draft['applicant']}\n\n{reply_text(draft)}", reply_markup=keyboard(CONFIRM_REPLY, CANCEL),
         link_preview_options={"is_disabled": True},
     )
 

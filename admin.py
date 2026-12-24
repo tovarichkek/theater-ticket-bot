@@ -36,7 +36,8 @@ from support import admin_router as support_router
 from tariffs import has_tariffs, requested_discounts, requested_total, saved_tariff_review, tariff_total
 from ui import (
     ADMIN_MENU, CANCEL, PAGE_SIZE, REAPPLY, SECRET_CODE, STATUS_LABELS, VIEW_QUEUE, keyboard, page_markup,
-    attendee_lines, attendee_tariff_lines, page_title, result_text, summary, tariff_offer_text, update_card,
+    applicant_chat_button, applicant_label, attendee_lines, attendee_tariff_lines, page_title,
+    result_text, summary, tariff_offer_text, update_card,
 )
 
 CONFIRM_DECISION = "Подтвердить решение"
@@ -147,11 +148,8 @@ async def show_request(message: Message, number: int, staff_ids: set[int]) -> No
         return
     status = request["status"]
     text = f"Заявка #{number} {STATUS_LABELS[status]}.\n\n{summary(request)}"
-    student = request["display_name"] or "Telegram-пользователь"
-    username = request["username"]
-    tag = f" · @{username}" if username else ""
-    text += f"\n\nСтудент — {student}{tag}\nTelegram ID — {request['chat_id']}"
-    if status == "accepted":
+    text += f"\n\n{applicant_label(request)}\nTelegram ID — {request['chat_id']}"
+    if status in {"new", "awaiting_tariff"}:
         visitors = attendee_tariff_lines(request) if has_tariffs(request) else attendee_lines(request)
         visitors = visitors or ["Данные не запрашивались."]
         text += "\n\nПосетители и группы\n" + "\n".join(visitors)
@@ -179,8 +177,8 @@ async def show_request(message: Message, number: int, staff_ids: set[int]) -> No
             buttons.append([button("Отправить уведомление", number, "notify")])
         if is_current_approval(request):
             buttons.append([button("Написать студенту", number, "contact")])
-    if username:
-        buttons.append([InlineKeyboardButton(text="Открыть чат в Telegram", url=f"https://t.me/{username}")])
+    if chat_button := applicant_chat_button(request):
+        buttons.append([chat_button])
     await message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None)
 
 
@@ -397,7 +395,8 @@ async def start_review(callback: CallbackQuery, callback_data: RequestAction, st
     if not review_available(request, action) or request["chat_id"] in staff_ids:
         await show_request(callback.message, number, staff_ids)
         return
-    await state.set_data({"number": number, "action": action, "version": request["tariff_version"]})
+    applicant = applicant_label(request)
+    await state.set_data({"number": number, "action": action, "version": request["tariff_version"], "applicant": applicant})
     if action == "accepted" and has_tariffs(request) and saved_tariff_review(request) is None:
         requested = requested_discounts(request)
         if requested:
@@ -406,12 +405,12 @@ async def start_review(callback: CallbackQuery, callback_data: RequestAction, st
             names = attendee_lines(request)
             to_check = "\n".join(f"{index}. {names[index - 1]}" for index in requested)
             await callback.message.answer(
-                f"Сверьте со списком профкома посетителей по заявке #{number}.\n\n{to_check}\n\n"
+                f"Сверьте со списком профкома посетителей по заявке #{number}.\n{applicant}\n\n{to_check}\n\n"
                 "Введите номера тех, чьё членство подтвердилось, через пробел или запятую.",
                 reply_markup=keyboard(CONFIRM_ALL_DISCOUNTS, NO_DISCOUNTS, CANCEL),
             )
             return
-    await ask_review_comment(callback.message, state, number, action)
+    await ask_review_comment(callback.message, state, number, action, applicant)
 
 
 def review_available(request, action: str) -> bool:
@@ -420,14 +419,14 @@ def review_available(request, action: str) -> bool:
     )
 
 
-async def ask_review_comment(message: Message, state: FSMContext, number: int, action: str) -> None:
+async def ask_review_comment(message: Message, state: FSMContext, number: int, action: str, applicant: str) -> None:
     await state.set_state(Review.comment)
     prompt = (
         f"Добавьте сообщение по заявке #{number} или нажмите «Без комментария»."
         if action == "accepted"
         else f"Укажите причину отклонения заявки #{number} или нажмите «Без комментария»."
     )
-    await message.answer(prompt, reply_markup=keyboard(SKIP_DECISION_COMMENT, CANCEL))
+    await message.answer(f"{prompt}\n\n{applicant}", reply_markup=keyboard(SKIP_DECISION_COMMENT, CANCEL))
 
 
 @router.callback_query(RequestAction.filter(F.action == "contact"))
@@ -439,9 +438,12 @@ async def start_contact(callback: CallbackQuery, callback_data: RequestAction, s
         return
     await callback.answer()
     if isinstance(callback.message, Message):
-        await state.set_data({"number": number, "action": "contact"})
+        applicant = applicant_label(request)
+        await state.set_data({"number": number, "action": "contact", "applicant": applicant})
         await state.set_state(Review.comment)
-        await callback.message.answer(f"Напишите сообщение студенту по заявке #{number}.", reply_markup=keyboard(CANCEL))
+        await callback.message.answer(
+            f"Напишите сообщение студенту по заявке #{number}.\n\n{applicant}", reply_markup=keyboard(CANCEL),
+        )
 
 
 review_text = F.text & ~F.text.startswith("/") & (F.text != CANCEL)
@@ -464,7 +466,7 @@ async def check_discounts(message: Message, state: FSMContext) -> None:
             await message.answer("Укажите подтверждённые номера из списка или нажмите «Льготы не подтверждены».")
             return
     await state.update_data(confirmed=confirmed)
-    await ask_review_comment(message, state, draft["number"], "accepted")
+    await ask_review_comment(message, state, draft["number"], "accepted", draft["applicant"])
 
 
 def contact_message(number: int, comment: str) -> str:
@@ -500,7 +502,7 @@ async def record_comment(message: Message, state: FSMContext) -> None:
             else result_text({**dict(request), **draft, "status": draft["action"]}, checked)
         )
     await message.answer(
-        f"Проверьте сообщение перед отправкой\n\n{preview}",
+        f"Проверьте сообщение перед отправкой\n{draft['applicant']}\n\n{preview}",
         reply_markup=keyboard(CONFIRM_DECISION, CANCEL),
         link_preview_options=NO_LINK_PREVIEW,
     )
@@ -625,15 +627,7 @@ async def confirm_review(message: Message, state: FSMContext, bot: Bot, staff_id
             response = f"Заявка #{number}. {delivery}\n\nКарточка — /request {number}"
         elif saved:
             delivery = await send_result(bot, number, staff_ids)
-            visitors = ""
-            if draft["action"] == "accepted":
-                approved_request = get_request(number)
-                attendees = (
-                    attendee_tariff_lines(approved_request) if has_tariffs(approved_request) else attendee_lines(approved_request)
-                )
-                if attendees:
-                    visitors = "\n\nПосетители и группы\n" + "\n".join(attendees)
-            response = f"Заявка #{number}. Решение сохранено. {delivery}{visitors}\n\nКарточка — /request {number}"
+            response = f"Заявка #{number}. Решение сохранено. {delivery}\n\nКарточка — /request {number}"
         else:
             response = "Заявка уже обработана или отозвана."
     await message.answer(response, reply_markup=ADMIN_MENU)

@@ -8,6 +8,7 @@ from pathlib import Path
 from time import time as unix_time
 
 from aiogram import Bot, F, Router
+from aiogram.enums import ParseMode
 from aiogram.exceptions import (
     TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramNotFound, TelegramRetryAfter,
 )
@@ -267,7 +268,7 @@ async def deliver_job(bot: Bot, day: str, job: tuple[str, int, int], staff_ids: 
                 for index, text in enumerate(messages):
                     if index:
                         await asyncio.sleep(1)
-                    await bot.send_message(chat_id, text)
+                    await bot.send_message(chat_id, text, parse_mode=ParseMode.HTML)
                     sent = True
         except TelegramRetryAfter as error:
             if not sent:

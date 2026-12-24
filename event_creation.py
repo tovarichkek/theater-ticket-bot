@@ -6,13 +6,13 @@ from aiogram.filters import Command
 from aiogram.filters.callback_data import CallbackData
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, Message
 from pydantic import Field
 
 from catalog import category_key
-from database import create_event, get_performance, update_event_info
+from database import create_event, event_theaters, get_performance, update_event_info
 from event_info import MOSCOW, event_time
-from ui import ADMIN_MENU, CANCEL, keyboard
+from ui import ADMIN_MENU, CANCEL, PAGE_SIZE, keyboard, page_markup, page_title, update_card
 
 CREATE_EVENT = "admin_create_event"
 CONFIRM_EVENT = "Создать сеанс"
@@ -24,6 +24,7 @@ TIMES_PROMPT = (
     "Первая строка — начало, вторая — окончание. Время по Москве.\n\n"
     "Пример\n15.01.2027 19:00\n15.01.2027 22:00"
 )
+SHOW_PROMPT = "Введите название спектакля."
 router = Router()
 
 
@@ -41,10 +42,29 @@ class EditEventInfo(CallbackData, prefix="event_info"):
     number: int = Field(gt=0, lt=2**63)
 
 
+class TheaterPicker(CallbackData, prefix="event_theater"):
+    action: str
+    number: int = Field(default=0, ge=0, lt=2**63)
+    page: int = Field(default=0, ge=0, lt=2**31)
+
+
+def theater_picker_button(text: str, action: str, number: int = 0, page: int = 0) -> InlineKeyboardButton:
+    return InlineKeyboardButton(text=text, callback_data=TheaterPicker(action=action, number=number, page=page).pack())
+
+
+def theaters_for_creation(index: int):
+    rows, index, pages, total = event_theaters(index, PAGE_SIZE, include_closed=True)
+    cancel = theater_picker_button("Отменить создание", "cancel")
+    items = [theater_picker_button(row["theater"], "choose", row["id"]) for row in rows]
+    title = page_title("Выберите театр или введите название нового", index, pages, total) if rows else "Введите название театра."
+    return title, page_markup(items, index, pages, lambda text, page: theater_picker_button(text, "page", page=page), cancel)
+
+
 async def begin(message: Message, state: FSMContext) -> None:
     await state.set_data({})
     await state.set_state(EventDraft.theater)
-    await message.answer("Введите название театра.", reply_markup=keyboard(CANCEL))
+    text, markup = theaters_for_creation(0)
+    await message.answer(text, reply_markup=markup)
 
 
 @router.message(Command("newevent"))
@@ -57,6 +77,33 @@ async def create_from_menu(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
     if isinstance(callback.message, Message):
         await begin(callback.message, state)
+
+
+@router.callback_query(EventDraft.theater, TheaterPicker.filter(F.action == "page"))
+async def theater_page(callback: CallbackQuery, callback_data: TheaterPicker) -> None:
+    text, markup = theaters_for_creation(callback_data.page)
+    await update_card(callback, text, markup)
+
+
+@router.callback_query(EventDraft.theater, TheaterPicker.filter(F.action == "choose"))
+async def reuse_theater(callback: CallbackQuery, callback_data: TheaterPicker, state: FSMContext) -> None:
+    event = get_performance(callback_data.number)
+    if event is None:
+        await callback.answer("Театр больше недоступен. Введите название вручную.", show_alert=True)
+        return
+    await callback.answer()
+    if isinstance(callback.message, Message):
+        await state.update_data(theater=event["theater"])
+        await state.set_state(EventDraft.show)
+        await callback.message.answer(f"Театр — {event['theater']}\n\n{SHOW_PROMPT}", reply_markup=keyboard(CANCEL))
+
+
+@router.callback_query(EventDraft.theater, TheaterPicker.filter(F.action == "cancel"))
+async def cancel_theater(callback: CallbackQuery, state: FSMContext) -> None:
+    await callback.answer()
+    await state.clear()
+    if isinstance(callback.message, Message):
+        await callback.message.answer("Создание сеанса отменено.", reply_markup=ADMIN_MENU)
 
 
 @router.callback_query(EditEventInfo.filter())
@@ -75,7 +122,7 @@ async def edit_event_info(callback: CallbackQuery, callback_data: EditEventInfo,
 
 plain_input = F.text & ~F.text.startswith("/") & (F.text != CANCEL)
 stage_prompts = {
-    EventDraft.theater.state: ("theater", EventDraft.show, "Введите название спектакля."),
+    EventDraft.theater.state: ("theater", EventDraft.show, SHOW_PROMPT),
     EventDraft.show.state: ("show", EventDraft.times, TIMES_PROMPT),
 }
 
@@ -90,7 +137,7 @@ async def record_label(message: Message, state: FSMContext) -> None:
     field, next_step, prompt = stage_prompts[await state.get_state()]
     await state.update_data({field: text})
     await state.set_state(next_step)
-    await message.answer(prompt)
+    await message.answer(prompt, reply_markup=keyboard(CANCEL))
 
 
 def entered_event_time(text: str) -> datetime:

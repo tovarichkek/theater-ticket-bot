@@ -25,7 +25,7 @@ from database import (
     catalog_import_enabled, event_details, initialize, managed_sessions, seat_prices, submit, sync_inventory, sync_performances,
 )
 from event_creation import CREATE_EVENT
-from event_info import event_time, send_event_card
+from event_info import event_time, send_event_card, session_time_label
 from notifications import SEND_TIME, notification_loop, router as notifications_router, set_subscription, subscribe_chat
 from report_handlers import router as report_router
 from roles import HasRole, Role, configured_roles, role_of
@@ -166,6 +166,10 @@ def current_catalog(base: dict) -> dict:
                 "categories": [],
                 "ends_at": datetime.fromtimestamp(row["ends_at"], timezone.utc).isoformat(),
             }
+            if row["starts_at"] is not None:
+                performances[row["performance"]]["starts_at"] = datetime.fromtimestamp(
+                    row["starts_at"], timezone.utc,
+                ).isoformat()
             received.add(key)
         performances[row["performance"]]["categories"].append(row["label"])
     return catalog
@@ -258,7 +262,8 @@ async def restricted_command(message: Message) -> None:
 
 @fallback_router.callback_query(
     F.data.startswith("request:") | F.data.startswith("adminview:") | F.data.startswith("report:")
-    | F.data.startswith("support:") | F.data.startswith("event_info:") | (F.data == CREATE_EVENT)
+    | F.data.startswith("support:") | F.data.startswith("event_info:") | F.data.startswith("event_theater:")
+    | (F.data == CREATE_EVENT)
     | F.data.startswith("student:") | F.data.startswith("subscription:") | F.data.startswith("membership:")
     | (F.data == REAPPLY)
 )
@@ -336,12 +341,21 @@ async def choose_performance(message: Message, state: FSMContext, catalog: dict,
     if not performances:
         await message.answer("Сеансы этого спектакля уже завершились. Выберите другой спектакль.")
         return
-    await state.update_data(show=show)
+    labels = []
+    for performance, session in performances.items():
+        starts_at = int(event_time(session["starts_at"]).timestamp()) if isinstance(session, dict) and "starts_at" in session else None
+        labels.append(session_time_label(performance, starts_at, session_details(session)[1]))
+    duplicate_labels = len(set(labels)) != len(labels)
+    options = {
+        f"{label} · №{index}" if duplicate_labels else label: performance
+        for index, (label, performance) in enumerate(zip(labels, performances), 1)
+    }
+    await state.update_data(show=show, performance_options=options)
     await state.set_state(Application.performance)
     for event in event_details(theater):
         if event["show"] == show and event["performance"] in performances:
             await send_event_card(bot, message.chat.id, event)
-    await message.answer("Выберите сеанс.", reply_markup=keyboard(*performances, CANCEL))
+    await message.answer("Выберите сеанс.", reply_markup=keyboard(*options, CANCEL))
 
 
 @application_router.message(Application.performance)
@@ -350,7 +364,7 @@ async def choose_category(message: Message, state: FSMContext, catalog: dict, de
     theater, show = draft["theater"], draft["show"]
     all_sessions = current_catalog(catalog).get(theater, {}).get(show, {})
     performances = open_performances(all_sessions, theater, show, closed_performances())
-    performance = message.text
+    performance = draft["performance_options"].get(message.text)
     if performance not in performances:
         await message.answer("Выберите сеанс кнопкой.")
         return

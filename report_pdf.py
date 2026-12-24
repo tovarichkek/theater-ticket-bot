@@ -3,7 +3,7 @@ from io import BytesIO
 from os import environ
 from pathlib import Path
 
-from report import report_attendees, report_counts, report_timestamp
+from report import report_attendees, report_counts, report_timestamp, session_heading, session_key
 
 
 def fonts() -> tuple[Path, Path]:
@@ -38,6 +38,7 @@ def summary_pdf(events, applications) -> bytes:
     subtitle = ParagraphStyle("Subtitle", fontName="SummarySans", fontSize=11, leading=15, textColor=muted)
     cell = ParagraphStyle("Cell", fontName="SummarySans", fontSize=9, leading=12, textColor=ink)
     header = ParagraphStyle("Header", parent=cell, fontName="SummaryBold", textColor=colors.white)
+    session_style = ParagraphStyle("Session", parent=cell, fontName="SummaryBold")
     quantity = ParagraphStyle("Quantity", parent=cell, fontName="SummaryBold", alignment=TA_RIGHT)
     quantity_header = ParagraphStyle("QuantityHeader", parent=header, alignment=TA_RIGHT)
 
@@ -46,19 +47,20 @@ def summary_pdf(events, applications) -> bytes:
 
     count, tickets = report_counts(events)
     rows = [[
-        paragraph("Театр", header), paragraph("Спектакль и сеанс", header),
-        paragraph("Категория", header), paragraph("Билеты", quantity_header),
+        paragraph("Сеанс и категория", header), paragraph("Билеты", quantity_header),
     ]]
-    for (theater, show, performance), categories in events.items():
+    session_rows = []
+    for key, categories in events.items():
+        session_rows.append(len(rows))
+        rows.append([paragraph(session_heading(key), session_style), ""])
         for category, number in sorted(categories.items()):
-            rows.append([
-                paragraph(theater, cell), paragraph(f"{show}\n{performance}", cell),
-                paragraph(category, cell), paragraph(number, quantity),
-            ])
-    table = Table(rows, colWidths=[101, 176, 152, 65], repeatRows=1, hAlign="LEFT")
+            rows.append([paragraph(category, cell), paragraph(number, quantity)])
+    table = Table(rows, colWidths=[429, 65], repeatRows=1, hAlign="LEFT")
     table.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), ink),
-        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, pale]),
+        *(("BACKGROUND", (0, row), (-1, row), pale) for row in session_rows),
+        *(("SPAN", (0, row), (1, row)) for row in session_rows),
+        *(("NOSPLIT", (0, row), (1, row + 1)) for row in session_rows),
         ("LINEBELOW", (0, 0), (-1, 0), 0.5, line),
         ("VALIGN", (0, 0), (-1, -1), "TOP"),
         ("LEFTPADDING", (0, 0), (-1, -1), 9),
@@ -91,11 +93,15 @@ def summary_pdf(events, applications) -> bytes:
         Spacer(1, 16),
         paragraph("Посетители по заявкам", subtitle),
     ]
+    previous = None
     for application in applications:
+        key = session_key(application)
+        if key != previous:
+            contents.extend((Spacer(1, 9), paragraph(session_heading(key), session_style)))
+            previous = key
         heading, *visitors = report_attendees(application)
         contents.extend((
-            Spacer(1, 9),
-            paragraph(f"{application['theater']} · {application['show']} · {application['performance']}", cell),
+            Spacer(1, 4),
             paragraph(heading, cell),
             paragraph("\n".join(visitors), cell),
         ))

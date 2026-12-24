@@ -97,7 +97,8 @@ def get_case(case_number: int, path: Path = DATABASE) -> sqlite3.Row | None:
     with closing(sqlite3.connect(path)) as connection:
         connection.row_factory = sqlite3.Row
         return connection.execute("""
-            SELECT link_cases.*, requests.chat_id, requests.theater, requests.show, requests.performance,
+            SELECT link_cases.*, requests.chat_id, requests.display_name, requests.username,
+                   requests.theater, requests.show, requests.performance,
                    performances.id AS performance_id
             FROM link_cases JOIN requests ON requests.id = link_cases.request_id
             LEFT JOIN performances USING (theater, show, performance)

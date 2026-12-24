@@ -57,6 +57,18 @@ def attendee_lines(request) -> list[str]:
     return [f"{name} · {group}" for name, group, _ in attendees(request)]
 
 
+def applicant_label(request) -> str:
+    name = request["display_name"] or "Telegram-пользователь"
+    username = request["username"]
+    return f"Студент — {name} · @{username}" if username else f"Студент — {name}"
+
+
+def applicant_chat_button(request) -> InlineKeyboardButton | None:
+    if username := request["username"]:
+        return InlineKeyboardButton(text="Открыть чат в Telegram", url=f"https://t.me/{username}")
+    return None
+
+
 def attendee_tariff_lines(request, checked: list[int] | None = None) -> list[str]:
     review = saved_tariff_review(request)
     if checked is None and review is not None:

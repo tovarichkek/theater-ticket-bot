@@ -1,6 +1,7 @@
 import asyncio
 
 from aiogram import F, Router
+from aiogram.enums import ParseMode
 from aiogram.filters import Command
 from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
@@ -34,7 +35,7 @@ async def send_report(callback: CallbackQuery) -> None:
     events = session_totals(rows)
     if not events or callback.data == "report:text":
         for text in report_messages(events, rows):
-            await callback.message.answer(text)
+            await callback.message.answer(text, parse_mode=ParseMode.HTML)
         return
     try:
         pdf = await asyncio.to_thread(summary_pdf, events, rows)
