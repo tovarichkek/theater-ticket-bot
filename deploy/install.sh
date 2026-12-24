@@ -36,6 +36,7 @@ fi
 install -d -m 0755 -o root -g root "$app"
 install -d -m 0700 -o theaterbot -g theaterbot "$app/data" "$app/backups"
 install -m 0644 "$source_dir/"*.py "$source_dir/requirements.txt" "$source_dir/catalog.example.json" "$app/"
+rm -f -- "$app/reset_test_data.py"
 if [[ $(realpath -- "$config") != "$app/config.local.json" ]]; then
     install -m 0600 -o theaterbot -g theaterbot "$config" "$app/config.local.json"
 fi

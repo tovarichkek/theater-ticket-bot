@@ -103,6 +103,12 @@ def initialize(path: Path = DATABASE) -> None:
         if "demo_ticket" not in performance_columns:
             connection.execute("ALTER TABLE performances ADD COLUMN demo_ticket INTEGER NOT NULL DEFAULT 0")
         connection.execute("""
+            CREATE TABLE IF NOT EXISTS reset_state (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                last_performance_id INTEGER NOT NULL
+            )
+        """)
+        connection.execute("""
             INSERT OR IGNORE INTO performances (theater, show, performance)
             SELECT DISTINCT theater, show, performance FROM requests
         """)
@@ -225,6 +231,11 @@ def archived_memberships(archive: Path) -> list[tuple[int]]:
         """).fetchall()
 
 
+def catalog_import_enabled(path: Path = DATABASE) -> bool:
+    with closing(sqlite3.connect(path)) as connection:
+        return connection.execute("SELECT 1 FROM reset_state").fetchone() is None
+
+
 def _remaining(connection, seance: tuple, key: str, now: int) -> int | None:
     inventory = connection.execute("""
         SELECT categories.capacity FROM performance_categories AS categories
@@ -295,13 +306,17 @@ def submit(chat_id: int, draft: dict, path: Path = DATABASE) -> int:
         if existing:
             return existing[0]
         seance = draft["theater"], draft["show"], draft["performance"]
-        connection.execute("""
-            INSERT OR IGNORE INTO performances (theater, show, performance) VALUES (?, ?, ?)
-        """, seance)
-        end, closed = connection.execute("""
+        performance = connection.execute("""
             SELECT ends_at, closed_at FROM performances
             WHERE theater = ? AND show = ? AND performance = ?
         """, seance).fetchone()
+        if performance is None:
+            if connection.execute("SELECT 1 FROM reset_state").fetchone():
+                raise PerformanceUnavailable
+            connection.execute(
+                "INSERT INTO performances (theater, show, performance) VALUES (?, ?, ?)", seance,
+            )
+        end, closed = performance or (None, None)
         now = int(time())
         if closed is not None or (end is not None and end <= now):
             raise PerformanceUnavailable
@@ -375,8 +390,11 @@ def create_event(
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("PRAGMA foreign_keys = ON")
         event = connection.execute("""
-            INSERT INTO performances (theater, show, performance, ends_at, created_by, ticket_pack)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO performances (id, theater, show, performance, ends_at, created_by, ticket_pack)
+            VALUES (MAX(
+                COALESCE((SELECT MAX(id) FROM performances), 0),
+                COALESCE((SELECT last_performance_id FROM reset_state), 0)
+            ) + 1, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (theater, show, performance) DO NOTHING
             RETURNING id
         """, (theater, show, seance, ends_at, admin_id, files is not None)).fetchone()

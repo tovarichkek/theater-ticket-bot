@@ -7,6 +7,7 @@ from catalog import category_name
 APPLY = "Подать заявку на билеты"
 MY_REQUESTS = "Мои заявки"
 MEMBERSHIP = "Профсоюз"
+SECRET_CODE = "Секретный код"
 CANCEL = "Отменить заполнение"
 REAPPLY = "apply_again"
 PAGE_SIZE = 8
@@ -37,6 +38,10 @@ def keyboard(*labels: str) -> ReplyKeyboardMarkup:
         keyboard=[[KeyboardButton(text=label)] for label in labels],
         resize_keyboard=True,
     )
+
+
+MAIN_MENU = keyboard(APPLY, MY_REQUESTS, MEMBERSHIP)
+ADMIN_MENU = keyboard(APPLY, MY_REQUESTS, MEMBERSHIP, SECRET_CODE)
 
 
 def summary(draft) -> str:

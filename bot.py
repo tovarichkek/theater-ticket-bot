@@ -22,18 +22,17 @@ from archive import archive_expired, archive_lock
 from catalog import category_key, category_name
 from database import (
     MAX_TICKETS, PROJECT, InsufficientTickets, MembershipRequired, PerformanceUnavailable, available_tickets, closed_performances,
-    expire_payments, initialize, managed_sessions, submit, sync_inventory, sync_performances,
+    catalog_import_enabled, expire_payments, initialize, managed_sessions, submit, sync_inventory, sync_performances,
     membership_status, record_membership, seat_prices,
 )
 from event_creation import CREATE_EVENT
 from student import router as student_router
 from support import student_router as link_support_router
 from test_storage import test_lock, test_mode
-from ui import APPLY, CANCEL, MEMBERSHIP, MY_REQUESTS, REAPPLY, keyboard, summary
+from ui import ADMIN_MENU, APPLY, CANCEL, MAIN_MENU, MEMBERSHIP, MY_REQUESTS, REAPPLY, keyboard, summary
 
 SKIP = "Без пожеланий"
 CONFIRM = "Подтвердить заявку"
-MAIN_MENU = keyboard(APPLY, MY_REQUESTS, MEMBERSHIP)
 MAX_NOTES = 400
 PUBLIC_COMMANDS = [
     BotCommand(command="start", description="Открыть главное меню"),
@@ -185,9 +184,10 @@ async def register_commands(bot: Bot, admin_ids: set[int]) -> None:
 
 
 @router.message(CommandStart())
-async def start(message: Message, state: FSMContext) -> None:
+async def start(message: Message, state: FSMContext, admin_ids: set[int]) -> None:
     await state.clear()
-    await message.answer("Здесь можно подать заявку на билеты.", reply_markup=MAIN_MENU)
+    is_admin = message.from_user is not None and message.from_user.id in admin_ids
+    await message.answer("Здесь можно подать заявку на билеты.", reply_markup=ADMIN_MENU if is_admin else MAIN_MENU)
 
 
 def membership_label(member: bool) -> str:
@@ -230,7 +230,7 @@ async def help_commands(message: Message, admin_ids: set[int]) -> None:
     commands = PUBLIC_COMMANDS + (ADMIN_COMMANDS if is_admin else [])
     lines = [f"/{item.command} — {item.description}" for item in commands]
     if is_admin:
-        lines.append("\nПример открытия по номеру — /request 1.")
+        lines.append("\nПример открытия по номеру — /request 1. Кнопка «Секретный код» доступна через /start.")
     lines.append("\nПо всем техническим проблемам и предложениям по сотрудничеству пишите https://t.me/tovarich_kek")
     await message.answer("\n".join(lines), link_preview_options={"is_disabled": True})
 
@@ -250,9 +250,10 @@ async def restricted_action(callback: CallbackQuery) -> None:
 
 @router.message(Command("cancel"))
 @router.message(F.text == CANCEL)
-async def cancel(message: Message, state: FSMContext) -> None:
+async def cancel(message: Message, state: FSMContext, admin_ids: set[int]) -> None:
     await state.clear()
-    await message.answer("Текущее действие отменено.", reply_markup=MAIN_MENU)
+    is_admin = message.from_user is not None and message.from_user.id in admin_ids
+    await message.answer("Текущее действие отменено.", reply_markup=ADMIN_MENU if is_admin else MAIN_MENU)
 
 
 @router.message(StateFilter(None), F.text == APPLY)
@@ -478,16 +479,18 @@ async def main() -> None:
             raise ValueError("Поле admin_ids должно содержать список числовых Telegram ID.")
         local_catalog = PROJECT / "catalog.local.json"
         demo_catalog = test_mode() or not local_catalog.exists()
-        catalog = read_json(PROJECT / "catalog.example.json" if demo_catalog else local_catalog)
-        if not valid_catalog(catalog):
-            raise ValueError("Сверьте структуру афиши с catalog.example.json.")
         bot = Bot(token=token.strip())
+        initialize()
+        catalog = {}
+        if catalog_import_enabled():
+            catalog = read_json(PROJECT / "catalog.example.json" if demo_catalog else local_catalog)
+            if not valid_catalog(catalog):
+                raise ValueError("Сверьте структуру афиши с catalog.example.json.")
     except TokenValidationError:
         raise SystemExit("Проверьте токен в config.local.json.") from None
     except ValueError as error:
         raise SystemExit(str(error)) from None
 
-    initialize()
     sync_performances([
         (theater, show, performance, session_details(session)[1])
         for theater, shows in catalog.items()

@@ -3,7 +3,7 @@ import logging
 import sqlite3
 from time import time
 
-from aiogram import Bot, F, Router
+from aiogram import Bot, Dispatcher, F, Router
 from aiogram.exceptions import (
     TelegramAPIError,
     TelegramBadRequest,
@@ -15,10 +15,11 @@ from aiogram.filters import BaseFilter, Command, CommandObject
 from aiogram.filters.callback_data import CallbackData
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
 from pydantic import Field
 
-from archive import archive_lock, close_event
+from archive import archive_lock, clear_bot_data, close_event
 from catalog import category_name
 from database import (
     InsufficientTickets, InventoryNotConfigured, PerformanceUnavailable,
@@ -33,7 +34,7 @@ from report_handlers import router as report_router
 from student import approval_shortcut, demo_payment_markup
 from support import admin_router as support_router
 from ui import (
-    APPLY, CANCEL, MY_REQUESTS, PAGE_SIZE, REAPPLY, STATUS_LABELS, keyboard, page_markup,
+    ADMIN_MENU, APPLY, CANCEL, MY_REQUESTS, PAGE_SIZE, REAPPLY, SECRET_CODE, STATUS_LABELS, keyboard, page_markup,
     page_title, result_text, summary, update_card, valid_http_link,
 )
 
@@ -70,6 +71,50 @@ class Review(StatesGroup):
     payment_link = State()
     comment = State()
     confirm = State()
+
+
+class SecretCode(StatesGroup):
+    entry = State()
+
+
+@router.message(F.text == SECRET_CODE)
+async def prompt_secret_code(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await state.set_state(SecretCode.entry)
+    await message.answer(
+        "Введите код действия. Код полного сброса сразу удаляет заявки, сеансы, платежи, "
+        "билеты, обращения, профили и архив. Чтобы выйти, нажмите «Отменить заполнение».",
+        reply_markup=keyboard(CANCEL),
+    )
+
+
+async def total_removal(message: Message, dispatcher: Dispatcher, catalog: dict) -> None:
+    storage = dispatcher.storage
+    assert isinstance(storage, MemoryStorage)
+    try:
+        async with archive_lock:
+            await asyncio.to_thread(clear_bot_data)
+            catalog.clear()
+            storage.storage.clear()
+    except (sqlite3.Error, OSError, RuntimeError) as error:
+        logging.error("Полный сброс не выполнен: %s", type(error).__name__)
+        await message.answer("Сброс не выполнен. Проверьте журнал бота или попробуйте ещё раз.")
+        return
+    logging.info("Полный сброс выполнен администратором %s", message.from_user.id)
+    await message.answer("Данные и архив очищены. Для новой афиши создайте сеанс через /newevent.",
+                         reply_markup=ADMIN_MENU)
+
+
+CODE_ACTIONS = {"TOTAL_REMOVAL": total_removal}
+
+
+@router.message(SecretCode.entry, F.text, ~F.text.startswith("/"), F.text != CANCEL)
+async def enter_secret_code(message: Message, dispatcher: Dispatcher, catalog: dict) -> None:
+    action = CODE_ACTIONS.get(message.text)
+    if action is None:
+        await message.answer("Код не распознан. Введите его ещё раз или отмените действие.")
+        return
+    await action(message, dispatcher, catalog)
 
 
 class RequestAction(CallbackData, prefix="request"):

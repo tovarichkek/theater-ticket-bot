@@ -123,3 +123,20 @@ def close_event(number: int, admin_id: int, database: Path = DATABASE, archive: 
             ORDER BY requests.id
         """, (number,)).fetchall()
         return move_requests(connection, rows, "event_closed")
+
+
+def clear_bot_data(database: Path = DATABASE, archive: Path = ARCHIVE) -> None:
+    with archive_transaction(database, archive) as connection:
+        prepare_history(connection)
+        connection.execute("""
+            INSERT INTO reset_state (singleton, last_performance_id)
+            SELECT 1, COALESCE(MAX(id), 0) FROM performances WHERE true
+            ON CONFLICT (singleton) DO UPDATE
+            SET last_performance_id = MAX(reset_state.last_performance_id, excluded.last_performance_id)
+        """)
+        for table in (
+            "ticket_files", "link_cases", "payments", "decisions", "requests",
+            "performance_categories", "performances", "membership_profiles",
+            "history.archived_requests", "history.archived_events",
+        ):
+            connection.execute(f"DELETE FROM {table}")
