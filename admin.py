@@ -35,7 +35,7 @@ from support import admin_router as support_router
 from tickets import deliver_tickets
 from ui import (
     ADMIN_MENU, APPLY, CANCEL, MY_REQUESTS, PAGE_SIZE, REAPPLY, SECRET_CODE, STATUS_LABELS, VIEW_QUEUE, keyboard, page_markup,
-    attendee_lines, page_title, result_text, summary, update_card,
+    attendee_lines, membership_label, page_title, result_text, summary, update_card,
 )
 
 CONFIRM_DECISION = "Подтвердить решение"
@@ -153,7 +153,7 @@ async def show_request(message: Message, number: int) -> None:
     tag = f" · @{username}" if username else ""
     text += f"\n\nСтудент — {student}{tag}\nTelegram ID — {request['chat_id']}"
     if request["membership_confirmed"] is not None:
-        member = "член профсоюза" if request["membership_confirmed"] else "не член профсоюза"
+        member = membership_label(request["membership_confirmed"])
         text += f"\nСтатус — {member} (со слов студента)."
     if status == "accepted":
         visitors = attendee_lines(request) or ["Данные не запрашивались."]

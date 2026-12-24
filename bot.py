@@ -32,7 +32,10 @@ from report_handlers import router as report_router
 from student import router as student_router
 from support import student_router as link_support_router
 from test_storage import test_lock, test_mode
-from ui import ADMIN_MENU, APPLY, CANCEL, MAIN_MENU, MEMBERSHIP, MY_REQUESTS, REAPPLY, attendee_lines, keyboard, summary
+from ui import (
+    ADMIN_MENU, APPLY, CANCEL, MAIN_MENU, MEMBERSHIP, MY_REQUESTS, REAPPLY, attendee_lines, keyboard,
+    membership_label, summary,
+)
 
 SKIP = "Без пожеланий"
 CONFIRM = "Подтвердить заявку"
@@ -41,7 +44,7 @@ PUBLIC_COMMANDS = [
     BotCommand(command="start", description="Открыть главное меню"),
     BotCommand(command="help", description="Показать список команд"),
     BotCommand(command="my", description="Посмотреть свои заявки"),
-    BotCommand(command="membership", description="Указать или посмотреть статус в профсоюзе"),
+    BotCommand(command="membership", description="Указать или посмотреть статус в профкоме"),
     BotCommand(command="myapproved", description="Посмотреть свои одобренные заявки"),
     BotCommand(command="link", description="Сообщить о проблеме со ссылкой"),
     BotCommand(command="ask", description="Задать вопрос по заявке"),
@@ -198,10 +201,6 @@ async def start(message: Message, state: FSMContext, admin_ids: set[int]) -> Non
     await message.answer(text, reply_markup=ADMIN_MENU if is_admin else MAIN_MENU)
 
 
-def membership_label(member: bool) -> str:
-    return "Член профсоюза" if member else "Не член профсоюза"
-
-
 @router.message(Command("membership"))
 @router.message(StateFilter(None), F.text == MEMBERSHIP)
 async def show_membership(message: Message) -> None:
@@ -210,8 +209,8 @@ async def show_membership(message: Message) -> None:
         await message.answer(f"Ваш статус — {membership_label(status)}.")
         return
     buttons = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=membership_label(True), callback_data="membership:yes")],
-        [InlineKeyboardButton(text=membership_label(False), callback_data="membership:no")],
+        [InlineKeyboardButton(text=membership_label(True).capitalize(), callback_data="membership:yes")],
+        [InlineKeyboardButton(text=membership_label(False).capitalize(), callback_data="membership:no")],
     ])
     await message.answer("Укажите статус один раз. Пока он сохраняется со слов студента.", reply_markup=buttons)
 
@@ -266,7 +265,7 @@ async def cancel(message: Message, state: FSMContext, admin_ids: set[int]) -> No
 async def begin_application(message: Message, state: FSMContext, catalog: dict) -> None:
     member = membership_status(message.chat.id)
     if member is None:
-        await message.answer("Сначала выберите статус в разделе «Профсоюз» или через /membership.", reply_markup=MAIN_MENU)
+        await message.answer("Сначала выберите статус в разделе «Профком» или через /membership.", reply_markup=MAIN_MENU)
         return
     catalog = current_catalog(catalog)
     closed = closed_performances()
@@ -276,7 +275,7 @@ async def begin_application(message: Message, state: FSMContext, catalog: dict) 
     ]
     if not theaters:
         await state.clear()
-        await message.answer("Сейчас в афише нет предстоящих сеансов.", reply_markup=MAIN_MENU)
+        await message.answer("Сейчас в афише нет предстоящих мероприятий.", reply_markup=MAIN_MENU)
         return
     await state.set_data({"submission_id": uuid4().hex, "member": member})
     await state.set_state(Application.theater)
@@ -467,7 +466,7 @@ async def save_application(message: Message, state: FSMContext) -> None:
         number = submit(message.chat.id, draft)
     except MembershipRequired:
         await state.clear()
-        await message.answer("Укажите статус в разделе «Профсоюз» и подайте заявку снова.", reply_markup=MAIN_MENU)
+        await message.answer("Укажите статус в разделе «Профком» и подайте заявку снова.", reply_markup=MAIN_MENU)
         return
     except InsufficientTickets as error:
         if error.remaining:

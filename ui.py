@@ -7,7 +7,7 @@ from catalog import category_name
 
 APPLY = "Подать заявку на билеты"
 MY_REQUESTS = "Мои заявки"
-MEMBERSHIP = "Профсоюз"
+MEMBERSHIP = "Профком"
 SUBSCRIPTIONS = "Рассылки"
 VIEW_QUEUE = "Посмотреть заявки"
 VIEW_SUPPORT = "Вопросы по заявкам"
@@ -51,6 +51,10 @@ ADMIN_MENU = ReplyKeyboardMarkup(
     ],
     resize_keyboard=True,
 )
+
+
+def membership_label(member: bool) -> str:
+    return "член профкома" if member else "не член профкома"
 
 
 def attendee_lines(request) -> list[str]:
