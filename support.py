@@ -1,6 +1,6 @@
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramAPIError
-from aiogram.filters import Command, CommandObject
+from aiogram.filters import Command, CommandObject, StateFilter
 from aiogram.filters.callback_data import CallbackData
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -9,8 +9,10 @@ from pydantic import Field
 
 from archive import archive_lock
 from student import StudentView, application_list, owned_request
-from support_store import LinkNoLongerAvailable, answer_case, can_replace_link, get_case, latest_case, open_case, open_cases
-from ui import APPLY, CANCEL, MY_REQUESTS, PAGE_SIZE, keyboard, page_markup, page_title, update_card, valid_http_link
+from support_store import (
+    LinkNoLongerAvailable, answer_case, can_replace_link, get_case, latest_case, open_case, open_case_shows, open_cases,
+)
+from ui import APPLY, CANCEL, MY_REQUESTS, PAGE_SIZE, VIEW_SUPPORT, keyboard, page_markup, page_title, update_card, valid_http_link
 
 student_router = Router()
 student_router.message.filter(F.chat.type == "private")
@@ -122,27 +124,45 @@ async def submit_issue(message: Message, state: FSMContext) -> None:
     await message.answer(response, reply_markup=keyboard(APPLY, MY_REQUESTS))
 
 
-def cases_page(index: int):
-    rows, index, pages, total = open_cases(index, PAGE_SIZE)
+def cases_page(index: int, show_id: int | None = None):
+    rows, index, pages, total = open_cases(index, PAGE_SIZE, show_id=show_id)
+    back = button("По спектаклю", "shows") if show_id is None else button("← Спектакли", "shows")
     if not rows:
-        return "Открытых обращений пока нет.", None
+        return "Открытых обращений пока нет.", InlineKeyboardMarkup(inline_keyboard=[[back]]) if show_id else None
     items = [
-        button(f"#{row['id']} · {TITLES[row['kind']]} · заявка #{row['request_id']}", "open", row["id"]) for row in rows
+        button(f"#{row['id']} · {TITLES[row['kind']]} · {row['show'][:28]} · заявка #{row['request_id']}", "open", row["id"])
+        for row in rows
     ]
-    return page_title("Обращения по заявкам", index, pages, total), page_markup(
-        items, index, pages, lambda label, page: button(label, "list", page=page),
+    title = "Обращения по заявкам" if show_id is None else f"{rows[0]['theater']} · {rows[0]['show']}"
+    action = "list" if show_id is None else "by_show"
+    return page_title(title, index, pages, total), page_markup(
+        items, index, pages, lambda label, page: button(label, action, show_id or 0, page), back,
+    )
+
+
+def shows_page(index: int):
+    rows, index, pages, total = open_case_shows(index, PAGE_SIZE)
+    items = [button(f"{row['show'][:36]} · {row['theater'][:25]}", "by_show", row["id"]) for row in rows]
+    title = page_title("Укажите спектакль", index, pages, total) if items else "Спектаклей с открытыми обращениями пока нет."
+    return title, page_markup(
+        items, index, pages, lambda label, page: button(label, "shows", page=page), button("← Все обращения", "list"),
     )
 
 
 @admin_router.message(Command("support"))
+@admin_router.message(StateFilter(None), F.text == VIEW_SUPPORT)
 async def support_queue(message: Message) -> None:
     text, markup = cases_page(0)
     await message.answer(text, reply_markup=markup)
 
 
-@admin_router.callback_query(SupportView.filter(F.action == "list"))
+@admin_router.callback_query(SupportView.filter(F.action.in_({"list", "shows", "by_show"})))
 async def support_page(callback: CallbackQuery, callback_data: SupportView) -> None:
-    text, markup = cases_page(callback_data.page)
+    if callback_data.action == "shows":
+        text, markup = shows_page(callback_data.page)
+    else:
+        show_id = callback_data.number if callback_data.action == "by_show" else None
+        text, markup = cases_page(callback_data.page, show_id)
     await update_card(callback, text, markup)
 
 
@@ -152,13 +172,19 @@ async def show_case(callback: CallbackQuery, callback_data: SupportView) -> None
     if case is None or case["answered_at"] is not None:
         await callback.answer("Обращение уже обработано или в архиве.", show_alert=True)
         return
-    text = f"{TITLES[case['kind']]} · обращение #{case['id']} к заявке #{case['request_id']}\n\n{case['description']}"
+    text = (
+        f"{TITLES[case['kind']]} · обращение #{case['id']} к заявке #{case['request_id']}\n"
+        f"{case['theater']} · {case['show']} · {case['performance']}\n\n{case['description']}"
+    )
     text += f"\n\nКарточка заявки — /request {case['request_id']}"
     actions = [[button("Дать новую ссылку", "replace", case["id"])]] if case["kind"] == "link" else []
     answer_label = "Ответить без новой ссылки" if case["kind"] == "link" else "Ответить"
+    navigation = [button("← Все обращения", "list")]
+    if case["performance_id"] is not None:
+        navigation.append(button("К спектаклю", "by_show", case["performance_id"]))
     markup = InlineKeyboardMarkup(inline_keyboard=actions + [
         [button(answer_label, "reply", case["id"])],
-        [button("← Обращения", "list")],
+        navigation,
     ])
     await update_card(callback, text, markup)
 

@@ -11,7 +11,7 @@ from aiogram.exceptions import (
     TelegramNotFound,
     TelegramRetryAfter,
 )
-from aiogram.filters import BaseFilter, Command, CommandObject
+from aiogram.filters import BaseFilter, Command, CommandObject, StateFilter
 from aiogram.filters.callback_data import CallbackData
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -34,7 +34,7 @@ from student import approval_shortcut
 from support import admin_router as support_router
 from tickets import deliver_tickets
 from ui import (
-    ADMIN_MENU, APPLY, CANCEL, MY_REQUESTS, PAGE_SIZE, REAPPLY, SECRET_CODE, STATUS_LABELS, keyboard, page_markup,
+    ADMIN_MENU, APPLY, CANCEL, MY_REQUESTS, PAGE_SIZE, REAPPLY, SECRET_CODE, STATUS_LABELS, VIEW_QUEUE, keyboard, page_markup,
     attendee_lines, page_title, result_text, summary, update_card,
 )
 
@@ -255,9 +255,10 @@ def events_page(view: str, number: int, index: int):
 
 
 @router.message(Command("queue"))
-async def queue(message: Message, command: CommandObject) -> None:
+@router.message(StateFilter(None), F.text == VIEW_QUEUE)
+async def queue(message: Message, command: CommandObject | None = None) -> None:
     try:
-        after = read_number(command.args or "0", allow_zero=True)
+        after = read_number(command.args if command and command.args else "0", allow_zero=True)
     except ValueError:
         await message.answer("Введите /queue или /queue с номером последней заявки.")
         return

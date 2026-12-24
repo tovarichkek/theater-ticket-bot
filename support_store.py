@@ -11,6 +11,11 @@ LINK_REQUEST = """
     LEFT JOIN performances USING (theater, show, performance)
     WHERE requests.id = ?
 """
+OPEN_CASES = """
+    SELECT link_cases.id, request_id, kind, requests.theater, requests.show, requests.performance
+    FROM link_cases JOIN requests ON requests.id = link_cases.request_id
+    WHERE answered_at IS NULL
+"""
 
 
 def can_replace_link(request: sqlite3.Row | None) -> bool:
@@ -65,18 +70,35 @@ def latest_cases(request_number: int, path: Path = DATABASE) -> list[sqlite3.Row
         """, (request_number,)).fetchall()
 
 
-def open_cases(index: int, limit: int, path: Path = DATABASE):
-    return _page("""
-        SELECT id, request_id, kind FROM link_cases WHERE answered_at IS NULL ORDER BY id
+def open_cases(index: int, limit: int, path: Path = DATABASE, *, show_id: int | None = None):
+    return _page(f"""
+        {OPEN_CASES}
+        AND (? IS NULL OR (requests.theater, requests.show) = (
+            SELECT theater, show FROM performances WHERE id = ?
+        ))
+        ORDER BY link_cases.id
+    """, (show_id, show_id), index, limit, path)
+
+
+def open_case_shows(index: int, limit: int, path: Path = DATABASE):
+    return _page(f"""
+        SELECT MIN(performances.id) AS id, cases.theater, cases.show
+        FROM ({OPEN_CASES}) AS cases JOIN performances USING (theater, show, performance)
+        GROUP BY cases.theater, cases.show
+        ORDER BY cases.theater, cases.show
     """, (), index, limit, path)
 
 
 def get_case(case_number: int, path: Path = DATABASE) -> sqlite3.Row | None:
     with closing(sqlite3.connect(path)) as connection:
         connection.row_factory = sqlite3.Row
-        return connection.execute(
-            "SELECT * FROM link_cases WHERE id = ?", (case_number,)
-        ).fetchone()
+        return connection.execute("""
+            SELECT link_cases.*, requests.theater, requests.show, requests.performance,
+                   performances.id AS performance_id
+            FROM link_cases JOIN requests ON requests.id = link_cases.request_id
+            LEFT JOIN performances USING (theater, show, performance)
+            WHERE link_cases.id = ?
+        """, (case_number,)).fetchone()
 
 
 class LinkNoLongerAvailable(ValueError):

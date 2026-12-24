@@ -9,6 +9,8 @@ APPLY = "Подать заявку на билеты"
 MY_REQUESTS = "Мои заявки"
 MEMBERSHIP = "Профсоюз"
 SUBSCRIPTIONS = "Рассылки"
+VIEW_QUEUE = "Посмотреть заявки"
+VIEW_SUPPORT = "Вопросы по заявкам"
 SECRET_CODE = "Секретный код"
 CANCEL = "Отменить заполнение"
 REAPPLY = "apply_again"
@@ -41,7 +43,14 @@ def keyboard(*labels: str) -> ReplyKeyboardMarkup:
 
 
 MAIN_MENU = keyboard(APPLY, MY_REQUESTS, MEMBERSHIP, SUBSCRIPTIONS)
-ADMIN_MENU = keyboard(APPLY, MY_REQUESTS, MEMBERSHIP, SUBSCRIPTIONS, SECRET_CODE)
+ADMIN_MENU = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text=VIEW_QUEUE), KeyboardButton(text=VIEW_SUPPORT)],
+        *MAIN_MENU.keyboard,
+        [KeyboardButton(text=SECRET_CODE)],
+    ],
+    resize_keyboard=True,
+)
 
 
 def attendee_lines(request) -> list[str]:

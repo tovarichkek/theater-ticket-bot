@@ -194,7 +194,8 @@ async def start(message: Message, state: FSMContext, admin_ids: set[int]) -> Non
     await state.clear()
     subscribe_chat(message.chat.id)
     is_admin = message.from_user is not None and message.from_user.id in admin_ids
-    await message.answer("Здесь можно подать заявку на билеты.", reply_markup=ADMIN_MENU if is_admin else MAIN_MENU)
+    text = "Откройте заявки или вопросы в нижнем меню." if is_admin else "Здесь можно подать заявку на билеты."
+    await message.answer(text, reply_markup=ADMIN_MENU if is_admin else MAIN_MENU)
 
 
 def membership_label(member: bool) -> str:
